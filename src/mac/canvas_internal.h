@@ -588,6 +588,7 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
 bool bs_av_encode_straight(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<MTLTexture> dst_unorm,
                            bool need_buf_barrier, char *err_buf, size_t err_cap);
 
+// Converts a finished BGRA8Unorm frame to tightly packed BT.709 limited-range planar YUV420P.
 bool bs_av_encode_yuv420p(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<MTLBuffer> dst_yuv,
                           uint32_t w, uint32_t h, uint32_t frame_ix, bool need_buf_barrier,
                           char *err_buf, size_t err_cap);

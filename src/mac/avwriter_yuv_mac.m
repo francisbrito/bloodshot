@@ -17,8 +17,10 @@
 #include <stdatomic.h>
 #include <string.h>
 
+// Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
 
+// High slot numbers stay disjoint from AVAssetWriter (0..15) and RGB48 capture (128..143).
 enum { YUV_BASE = 160, YUV_SLOTS = 16 };
 
 typedef struct {
@@ -123,6 +125,7 @@ static NSString *yuv_msl_source(void) {
     return source;
 }
 
+// Serialized by bs_cv_mu.
 static id<MTLComputePipelineState> yuv_pipeline(char *err_buf, size_t err_cap) {
     static id<MTLComputePipelineState> pipeline;
     if (pipeline) return pipeline;
@@ -239,6 +242,7 @@ bool bs_yuv420_close(uint64_t handle, bool abort_pipe, bool *out_ok) {
     return true;
 }
 
+// Called under bs_cv_mu from bs_av_stage_target.
 bool bs_yuv420_stage(uint64_t handle, BsAvTarget *target) {
     BsYuvCapture *c = bs_yuv420_slot_locked(handle);
     if (!c) return false;
@@ -306,6 +310,7 @@ bool bs_yuv420_attach_cb(uint64_t handle, id<MTLCommandBuffer> cb) {
     return true;
 }
 
+// Called under bs_cv_mu from bs_av_mark_captured.
 bool bs_yuv420_mark(uint64_t handle, bool ok) {
     BsYuvCapture *c = bs_yuv420_slot_locked(handle);
     if (!c) return false;
@@ -392,6 +397,7 @@ static inline void bt709_ycc_cpu(const uint8_t *bgra, float *out_y, float *out_c
     *out_cr = (r - y) * (1.0f / 1.5748f);
 }
 
+// Mirrors av_bgra_to_yuv420p for direct CPU-buffer Encoder.write_frame callers.
 void bs_yuv420_bgra_to_yuv420p_cpu(const uint8_t *bgra, uint8_t *dst, uint32_t w, uint32_t h, uint32_t frame_ix) {
     const uint32_t cw = w >> 1u;
     const uint32_t ch = h >> 1u;

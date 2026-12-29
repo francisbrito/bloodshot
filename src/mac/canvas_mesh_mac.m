@@ -1,3 +1,5 @@
+// Native shutter draws and oversized project layers rasterize before effects,
+// matte routing and LayerComp.
 #import "canvas_internal.h"
 #import "../vendor/ui/mac/ui_types.h"
 #import "../vendor/ui/mac/shaders_msl.h"
@@ -42,6 +44,7 @@ typedef struct {
     size_t idx_cap;
 } BsMeshRasterState;
 
+// Serialized by the canvas lock on the shared Metal device.
 static BsMeshRasterState g_mr;
 
 bool bs_tris_queued(const TriInst *tris, uint64_t count) {
@@ -86,6 +89,7 @@ static id<MTLRenderPipelineState> make_pso(id<MTLDevice> device, id<MTLLibrary> 
     if (blend) {
         a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationAdd;
         a.sourceRGBBlendFactor = a.sourceAlphaBlendFactor = MTLBlendFactorOne;
+        // quad_fs returns a separate coverage mask in its second output.
         a.destinationRGBBlendFactor = a.destinationAlphaBlendFactor =
             dual_src ? MTLBlendFactorOneMinusSource1Alpha : MTLBlendFactorOneMinusSourceAlpha;
     }
@@ -504,7 +508,7 @@ bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
         }
         if (nq) {
             const FrameUniforms u = { { (float)target.width / scale, (float)target.height / scale }, scale, 0 };
-            const ClipRect unused_clip = {0};
+            const ClipRect unused_clip = {0}; // quad_fs binding 2; cv_batchable rejects UI_FLAG_CLIP_INDEX
             [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u.viewport_pt length:sizeof(u.viewport_pt) atIndex:4];
@@ -530,6 +534,8 @@ bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
         }
     }
 
+    // The command buffer retains this copy. Never borrow the UI ring, the
+    // grow-only mesh upload or the caller's storage across a deferred submit.
     id<MTLBuffer> upload = nil;
     if (nt > 0) {
         const size_t len = nt * sizeof(*tris);
@@ -610,6 +616,8 @@ bool bs_mesh_encode(BsLayerMesh *mesh, id<MTLCommandBuffer> cb, id<MTLTexture> t
     return true;
 }
 
+// The UI's offscreen wait can time out and its return value is just elapsed time.
+// Check this draw before reusing the shared upload, including on an aborted frame.
 bool bs_mesh_complete(BsLayerMesh *mesh, char *err, size_t cap) {
     id<MTLCommandBuffer> draw = mesh->draw;
     mesh->draw = nil;

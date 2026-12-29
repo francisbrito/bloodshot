@@ -142,6 +142,8 @@ static bool cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTL
     const bool run_lens = (g_cv.tails & BS_TAIL_LENS) != 0u;
     const bool run_cinema = emits && (g_cv.tails & BS_TAIL_CINEMA) != 0u;
     const bool av_nv12 = g_cv.av.output == BS_OUT_420_8 && g_cv.av.chroma != nil;
+    // Keep premultiplied light through every effect. Only the final transfer into a
+    // transparent ProRes buffer converts to straight alpha.
     id<MTLTexture> av_dst = emits && !g_cv.av.straight_alpha && !av_nv12 ? g_cv.av.dst : nil;
     id<MTLTexture> cur = base;  // nil: g_cv.frame
     bool in_av = false;
@@ -694,6 +696,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_finish(void) {
         } else if (g_cv.tails_done || !has_work) {
             ok = !emits || (async_out ? bs_cv_submit_async_locked(g_cv.av_handle) : bs_cv_submit_locked());
         } else {
+            // A skipped final layer still owes the shutter its tails.
             if (!g_replay.batch) g_replay.batch = [bs_metal_queue() commandBuffer];
             ok = g_replay.batch && cv_encode_tails(g_replay.batch, nil, nil) &&
                  (async_out ? bs_cv_submit_async_locked(g_cv.av_handle) : bs_cv_submit_locked());

@@ -33,9 +33,12 @@
 // Take frames only from the float canvas, in the layout the codec stores: HEVC becomes 10-bit Main10,
 // ProRes 4444 gets 16 bits, and H.264 gets 8-bit 4:2:0 that the canvas has already dithered.
 #define BS_AV_CODEC_DEEP 256uLL
+// Write a piece (avwriter_piece_mac.m): fragmented MP4, silent, one keyframe and no reordering.
 #define BS_AV_CODEC_PIECE 512uLL
 #define BS_AV_CODEC_NV12 1024uLL
-enum { BS_AV_CAPTURE_RGB48 = 3, BS_AV_CAPTURE_YUV420P = 4, BS_AV_RING_MAX = 3 };
+// Raw GPU capture sessions for Blood's FFmpeg pipe (no AVAssetWriter, Aqua session or XPC).
+enum { BS_AV_CAPTURE_RGB48 = 3, BS_AV_CAPTURE_YUV420P = 4 };
+enum { BS_AV_RING_MAX = 3 };
 
 typedef enum {
     BS_AV_CODEC_H264 = 0,
@@ -84,9 +87,9 @@ typedef struct {
     uint32_t width;
     uint32_t height;
     uint32_t fps;
-    bool straight_alpha;
+    bool straight_alpha;  // explicit transparent ProRes 4444 only
     bool deep;
-    BsOutput output;
+    BsOutput output;      // the layout of every pixel buffer
     int64_t frame_ix;
     bool failed;
     bool timed_out;
@@ -210,14 +213,19 @@ AVAssetWriter *bs_av_piece_open(NSString *path, BsAvPiece **out_piece);
 
 // --- avwriter_capture_mac.m
 
+// The CoreVideo pixel format of `output`.
 OSType bs_av_pixel_format(BsOutput output);
+// Drops the staged and the last captured pixel buffer.
 void bs_av_capture_release(BsAvWriter *s);
 void bs_av_drain_async(BsAvWriter *s);
 uint32_t bs_capture_max_in_flight(void);
 uint32_t bs_capture_pace_us(void);
+// Opens/closes a raw GPU capture session (RGB48 or YUV420P) for the FFmpeg pipe.
 uint64_t bs_raw_capture_open(uint64_t codec_id, uint32_t w, uint32_t h);
 bool bs_raw_capture_close(uint64_t handle);
 bool bs_raw_capture_abort(uint64_t handle);
+
+// --- avwriter_yuv_mac.m
 
 enum { BS_YUV_RING_SLOTS = 4 };
 

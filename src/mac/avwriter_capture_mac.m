@@ -17,6 +17,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <unistd.h>
 
+// Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
 
 static _Atomic uint32_t g_capture_max_in_flight = 0u;
@@ -262,6 +263,7 @@ static BsAvLayout av_layout(BsOutput output) {
 
 OSType bs_av_pixel_format(BsOutput output) { return av_layout(output).pixels; }
 
+// Plane `plane` of an encoder buffer as a writable texture.
 static id<MTLTexture> av_plane(IOSurfaceRef surf, MTLPixelFormat format, NSUInteger plane) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                                   width:IOSurfaceGetWidthOfPlane(surf, plane)
@@ -691,6 +693,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_commit_captured(uint64_t handle) {
                     if (!bs_av_append_frame(s, pb, pts, @"AVAssetWriter appendPixelBuffer failed")) {
                         atomic_store(&s->async_failed, true);
                     } else {
+                        // Kept for repeat_last: a held frame is appended again, not redrawn.
                         if (s->last_pb) CVPixelBufferRelease(s->last_pb);
                         s->last_pb = CVPixelBufferRetain(pb);
                     }

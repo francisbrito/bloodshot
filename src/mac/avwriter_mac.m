@@ -660,6 +660,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_finish(uint64_t handle) {
         }
         CMTime max_dur = CMTimeMake(s->frame_ix, (int32_t)s->fps);
         if (s->failed || s->timed_out || !bs_av_audio_pump(s, max_dur, true)) {
+            // The failure that broke the session is the last error: keep it, and write no file.
             discard_output(s->writer, s->output_path, s->timed_out);
         } else {
             const char *env_ms = getenv("BLOODSHOT_AV_TIMEOUT_MS");
@@ -669,6 +670,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_finish(uint64_t handle) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             AVAssetWriter *w = s->writer;
             dispatch_async(s->io_queue, ^{
+                // Bound the movie edit list independently of the packet durations.
                 if (max_dur.value > 0 && w.status == AVAssetWriterStatusWriting) {
                     [w endSessionAtSourceTime:max_dur];
                 }

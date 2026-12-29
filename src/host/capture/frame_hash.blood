@@ -67,7 +67,6 @@ priv fn wy_u32x4(h: FrameHash, v: simd<u32, 4>) -> FrameHash {
     wy_step(h, pack_u32_pair(a[0], a[1]), pack_u32_pair(a[2], a[3]))
 }
 
-/// Folds `xs.len` and every canonicalised float in `xs` (including trailing 1..3 lanes) into `h`.
 @budget(max_heap_allocs: 0)
 pub fn hash_strokes(h0: FrameHash, q: StrokeQueue) -> FrameHash {
     let h = wy_step(h0, q.points.len(), q.runs.len())
@@ -99,6 +98,8 @@ pub fn hash_skins(h0: FrameHash, q: SkinQueue) -> FrameHash {
     h
 }
 
+/// Folds `xs.len` and every canonicalised float in `xs` (including trailing 1..3 lanes) into `h`.
+@budget(max_heap_allocs: 0)
 priv fn wy_f32s(h0: FrameHash, xs: [f32]) -> FrameHash {
     let h = wy_step(h0, xs.len, WY_S3)
     let i: u64 = 0

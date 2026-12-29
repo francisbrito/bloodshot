@@ -70,6 +70,7 @@ static bool cv_wait_cb(id<MTLCommandBuffer> cb) {
     return false;
 }
 
+// UI draws run on another queue. Drain both buffers even if the first failed.
 bool bs_cv_submit_locked(void) {
     id<MTLCommandBuffer> cb = bs_cv_take_batch_locked();
     [cb commit];
