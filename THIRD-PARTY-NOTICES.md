@@ -33,6 +33,12 @@ License: **Apache License, Version 2.0** (reproduced verbatim below from the ups
 The analytic Henyey–Greenstein + Draine approximate Mie scattering phase function for water droplets (fog, clouds, and steam) in `src/mac/shaders/pathtrace_aether_trace_phase.metal.inc` (`ae_hg_draine_params`, `ae_eval_draine_norm`, `ae_sample_draine_cos`; also referenced in `src/mac/shaders/pathtrace_aether_sim.metal.inc`) is adapted from Jendersie and d'Eon (2023), SIGGRAPH 2023 Talks.
 License: **MIT License** (reproduced below).
 
+## Uneven Capsule Distance Function (`src/vendor/ui/mac/shaders.metal.inc`)
+
+The signed distance to a round cone segment in `stroke_quad_fs` is adapted from `sdUnevenCapsule` in [2D distance functions](https://iquilezles.org/articles/distfunctions2d/) by Inigo Quilez, whose [articles index](https://iquilezles.org/articles/) places all technical code snippets under the MIT License.
+`Copyright (c) Inigo Quilez`
+License: **MIT License** (reproduced below).
+
 ---
 
 ## SIL Open Font License, Version 1.1
