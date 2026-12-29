@@ -16,8 +16,8 @@ priv const AV_CODEC_AUTO_GUI: u64 = 64u64
 priv const AV_CODEC_DRAFT: u64 = 128u64
 /// Take the float canvas's own rounding, 10-bit for HEVC (BM_AV_CODEC_DEEP).
 priv const AV_CODEC_DEEP: u64 = 256u64
-/// Write a piece (BM_AV_CODEC_PIECE).
 priv const AV_CODEC_PIECE: u64 = 512u64
+priv const AV_CODEC_NV12: u64 = 1024u64
 priv const AV_CAPTURE_RGB48: u64 = 3u64
 priv const AV_CAPTURE_YUV420P: u64 = 4u64
 
@@ -94,8 +94,17 @@ pub struct RenderOptions {
     /// A short silent run of H.264 or HEVC as fragmented MP4 that starts on a keyframe, so a web page
     /// can append it to a playing video. Native hardware only.
     pub piece: bool = false
-    /// SVT-AV1 film grain synthesis level (0 = off, 1..=50); Mp4Av1 only.
     pub film_grain: u8 = 0u8
+    pub max_in_flight: u8 = 0u8
+    pub pace_us: u32 = 0u32
+    /// Draw only every `hold_frames`th frame and repeat it for the rest (2 is "on twos").
+    pub hold_frames: u8 = 1u8
+}
+
+pub fn RenderOptions.validate_hold_frames(options: RenderOptions) fails { Error } {
+    if options.hold_frames < 1u8 || options.hold_frames > 8u8 {
+        fail err(ErrorKind.Cli, "--hold-frames must be in 1..=8")
+    }
 }
 
 pub fn RenderOptions.validate_video_bitrate(options: RenderOptions) fails { Error } {
@@ -138,8 +147,21 @@ priv fn is_wav_path(path: str) -> bool {
 
 priv enum EncoderSink {
     AvWriter { handle: u64 }
+    FfmpegAsyncPipe { handle: u64 }
     FfmpegPipe { child: std.sys.PipeChild }
     FfmpegFailed { detail: str }
+}
+
+priv fn pack_nul_args(args: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..args.len {
+        let s = args[i]
+        for j in 0..s.len {
+            out.push(s.byte(j))
+        }
+        out.push(0u8)
+    }
+    out
 }
 
 priv const FFMPEG_STDERR_TAIL_BYTES: u64 = 2048
@@ -332,9 +354,14 @@ priv fn encoder_open_for(
             Format.MovProRes4444 => 2
             _ => 0
         }
+        let use_nv12 = !spec.deep && !options.transparent && !options.frame_hashes
+            && (base_codec == 0u64 || base_codec == 1u64)
+            && (spec.width_px.to_u64() & 1u64) == 0u64
+            && (spec.height_px.to_u64() & 1u64) == 0u64
         let codec_id = base_codec | (if options.backend is Backend.Auto { AV_CODEC_AUTO_GUI } else { 0u64 })
             | (if options.draft { AV_CODEC_DRAFT } else { 0u64 }) | (if spec.deep { AV_CODEC_DEEP } else { 0u64 })
             | (if options.piece { AV_CODEC_PIECE } else { 0u64 })
+            | (if use_nv12 { AV_CODEC_NV12 } else { 0u64 })
         let pb = ui.engine.shell_bytes(tmp)
         let ab = if av_audio_path.len > 0 { ui.engine.shell_bytes(av_audio_path) } else { std.bytes.Bytes.with_capacity(0) }
         let h = Host.av_open_with_bitrate(
@@ -358,7 +385,7 @@ priv fn encoder_open_for(
                 guard: EncoderGuard.open()
                 sink: EncoderSink.AvWriter { handle: h }
                 av_handle: h
-                pixels: if !spec.deep { "bgra8" } else if base_codec == 0 { "nv12" } else if base_codec == 1 { "p010" } else { "ayuv64" }
+                pixels: if use_nv12 { "nv12" } else if !spec.deep { "bgra8" } else if base_codec == 0 { "nv12" } else if base_codec == 1 { "p010" } else { "ayuv64" }
                 temp_audio_path
                 output_path: path.clone()
                 temp_path: tmp
@@ -379,11 +406,26 @@ priv fn encoder_open_for(
     let h = 0u64
     let raw_yuv = false
     if wide_capture(options.format) {
-        // FFmpeg owns the file and muxes audio. Metal supplies the graded samples.
         h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_RGB48,0,0,0,[])
         if h == 0 { fail err(ErrorKind.Encode, "failed to allocate RGB48 capture target") }
     } else if allow_gpu_yuv && yuv420_capture(spec, options) {
-        // Optional GPU BT.709 limited-range YUV420P capture; falls back to BGRA when unavailable.
+        let async_cmd = build_ffmpeg_cmd_for(tmp, spec, audio, options, true)
+        let packed = pack_nul_args(async_cmd.args.view_of())
+        let ph = Host.av_yuv_pipe_open(spec.width_px.to_u64().to_u32(), spec.height_px.to_u64().to_u32(), packed.view_of())
+        if ph != 0 {
+            return Encoder {
+                guard: EncoderGuard.open()
+                sink: EncoderSink.FfmpegAsyncPipe { handle: ph }
+                av_handle: ph
+                raw_buf: []
+                raw_yuv: true
+                temp_audio_path: ""
+                output_path: path.clone()
+                temp_path: tmp
+                frame_bytes: spec.frame_bytes()
+                frames_written: 0
+            }
+        }
         h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_YUV420P,0,0,0,[])
         raw_yuv = h != 0
     }
@@ -415,7 +457,7 @@ pub fn Encoder.native_av_handle(enc: Encoder) -> u64 { enc.av_handle }
 
 /// True when frames are piped to FFmpeg (including GPU-side RGB48 / YUV420P capture targets).
 @budget(max_heap_allocs: 0)
-priv fn encoder_is_ffmpeg(enc: Encoder) -> bool { enc.sink is EncoderSink.FfmpegPipe | EncoderSink.FfmpegFailed }
+priv fn encoder_is_ffmpeg(enc: Encoder) -> bool { enc.sink is EncoderSink.FfmpegPipe | EncoderSink.FfmpegAsyncPipe | EncoderSink.FfmpegFailed }
 
 /// Appends the just-completed canvas capture.
 pub fn Encoder.commit_captured(mut enc: Encoder) needs { std.sys.Process, Host } fails { Error } {
@@ -452,7 +494,7 @@ pub fn Encoder.write_frame(mut enc: Encoder, bgra: [u8]) needs { std.sys.Process
 }
 
 priv fn Encoder.write_input(mut enc: Encoder, bgra: [u8], reuse: bool) needs { std.sys.Process, Host } fails { Error } {
-    if enc.raw_yuv && !reuse {
+    if enc.raw_yuv && enc.raw_buf.len() > 0 && !reuse {
         if Host.av_read_captured(enc.av_handle, bgra, mut enc.raw_buf) == 0 {
             fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "YUV420P capture failed"))
         }
@@ -471,6 +513,15 @@ priv fn Encoder.write_input(mut enc: Encoder, bgra: [u8], reuse: bool) needs { s
                 .None
             }
             enc.sink = EncoderSink.AvWriter { handle }
+            err_opt
+        }
+        EncoderSink.FfmpegAsyncPipe { handle } => {
+            let err_opt: Option<Error> = if Host.av_write_frame(handle, bgra) == 0 {
+                .Some(err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "ffmpeg async pipe failed writing frame")))
+            } else {
+                .None
+            }
+            enc.sink = EncoderSink.FfmpegAsyncPipe { handle }
             err_opt
         }
         EncoderSink.FfmpegPipe { child } => {
@@ -519,6 +570,13 @@ pub fn Encoder.close(move enc: Encoder) needs { std.sys.Fs, std.sys.Process, Hos
                 fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter finalization failed for '$output_path'"))
             }
         }
+        EncoderSink.FfmpegAsyncPipe { handle } => {
+            if Host.av_finish(handle) == 0 {
+                std.sys.Fs.remove(temp_path) ?? ()
+                if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+                fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "ffmpeg async pipe finalization failed for '$output_path'"))
+            }
+        }
         EncoderSink.FfmpegPipe { child } => {
             let out = try { child.close()? } catch {
                 std.sys.IoError { .. } => {
@@ -554,6 +612,7 @@ pub fn Encoder.abort(move enc: Encoder) needs { std.sys.Fs, std.sys.Process, Hos
     EncoderGuard.close(move guard)
     match move sink {
         EncoderSink.AvWriter { handle } => { let _ = Host.av_abort(handle) }
+        EncoderSink.FfmpegAsyncPipe { handle } => { let _ = Host.av_abort(handle) }
         EncoderSink.FfmpegPipe { child } => child.abort()
         EncoderSink.FfmpegFailed { .. } => {}
     }

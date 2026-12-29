@@ -611,6 +611,9 @@ priv fn render_video_resumable<Rig: Painter>(
     if spec.deep || wide_capture(options.format) {
         fail err(ErrorKind.Cli, "--resume is not supported for deep (16-bit) or wide-capture (10-bit/RGB16) video outputs")
     }
+    if options.hold_frames != 1u8 {
+        fail err(ErrorKind.Cli, "--resume is not supported with --hold-frames")
+    }
     let straight = (std.os.target_os() == 0u8 || std.os.target_os() == 2u8) && options.transparent
         && (options.format is Format.MovProRes4444 | Format.WebmVp9)
     let stage_dir = resume_stage_dir(out_path)

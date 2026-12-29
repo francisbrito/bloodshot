@@ -60,6 +60,12 @@ pub struct FilmCli {
     pub scale: u64
     @cli.Command(long: "backend", help: "Encoder backend: auto | ffmpeg | vaapi | nvenc | mf | avfoundation", default: "auto")
     pub backend: str
+    @cli.Command(long: "max-in-flight", help: "Max in-flight GPU capture frames (1..=3; default 2 interactive, 3 headless)", default: "0")
+    pub max_in_flight: u64
+    @cli.Command(long: "pace-us", help: "Optional inter-frame yield in microseconds for desktop responsiveness", default: "0")
+    pub pace_us: u64
+    @cli.Command(long: "hold-frames", help: "Draw every Nth video frame and repeat it (1..=8; 2 animates on twos)", default: "1")
+    pub hold_frames: u64
     @cli.Command(long: "frame-hashes", help: "Print SHA-256 of each raw BGRA frame before encoding")
     pub frame_hashes: bool
     @cli.Command(long: "crf", help: "Encoder quality CRF (ffmpeg, default 17 or the chosen preset)")

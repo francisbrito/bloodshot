@@ -1,0 +1,181 @@
+namespace bloodshot
+
+priv const SKIN_W: u64 = 64
+priv const SKIN_H: u64 = 48
+
+priv fn skin_stage() -> Stage {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    st.begin()
+    st.canvas = ui.Rect.new(0.0, 0.0, 64.0, 48.0)
+    st
+}
+
+priv fn skin_corner(x: f32, y: f32) -> SkinRestVertex {
+    SkinRestVertex {
+        x, y, r: 1.0f32.to_f16(), g: 0.0f32.to_f16(), b: 0.0f32.to_f16(), a: 1.0f32.to_f16()
+        bone_idx: 0u32, bone_weight: 255u32
+        part_z: 0u16, flags: 0u16
+    }
+}
+
+priv fn skin_square_mesh(red: f32, green: f32) -> u64 needs { Host } {
+    let verts = [skin_corner(0.0, 0.0), skin_corner(16.0, 0.0), skin_corner(16.0, 16.0), skin_corner(0.0, 16.0)]
+    for i in 0..4 {
+        verts[i] = SkinRestVertex { r: red.to_f16(), g: green.to_f16(), ..verts[i] }
+    }
+    let opaque: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let none: [u32; 0] = []
+    Host.skin_mesh_upload(verts, opaque, none, 0u32)
+}
+
+priv fn skin_at(mut st: Stage, mesh: u64, x: f32, y: f32, base_z: u16) {
+    let bones = [SkinBone { m00: 1.0, m01: 0.0, tx: x, m10: 0.0, m11: 1.0, ty: y }]
+    let instances = [SkinInstance { bone_offset: 0u32, base_z, boil_step: 0u8, flags: 0u8 }]
+    st.skin_draw(mesh, bones, instances, 0.0)
+}
+
+priv fn skin_block(mut st: Stage, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32) {
+    let ink = ui.Color.from_rgb(rgb, 1.0)
+    st.tri(ui.engine.tri_solid(x0, y0, x1, y0, x1, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+    st.tri(ui.engine.tri_solid(x0, y0, x1, y1, x0, y1, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+priv fn skin_stroke(mut st: Stage, y: f32, rgba: u32) {
+    let pts = [
+        StrokePoint { x: 4.0, y, radius: 3.0f32.to_f16(), pad: 0u16, color: rgba, stroke_id: 0u32, arc_len: 0.0 }
+        StrokePoint { x: 60.0, y, radius: 3.0f32.to_f16(), pad: 0u16, color: rgba, stroke_id: 0u32, arc_len: 0.0 }
+    ]
+    st.stroke_points(pts, STROKE_SMOOTH, 0.0, 0u32)
+}
+
+priv fn skin_frame(st: Stage, other: u64) -> Option<buf<u8>> needs { ui.WindowHost, Host } {
+    let sh = ui.Window.open(1.0, 1.0, "skin", ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    defer sh.close()
+    let blank: [f32; 0] = []
+    let quads: [ui.engine.QuadInst; 0] = []
+    let images: [ui.engine.ImageInst; 0] = []
+    let picture: [u64; 3] = [0; 3]
+    assert Host.canvas_begin(0u64, 0u32, 0.0, 0u32) == 1u64
+    assert Host.canvas_strokes(st.stroke_queue.points.view_of(), st.stroke_queue.runs.view_of()) == 1u64
+    assert Host.canvas_skins(st.skin_queue.bones.view_of(), st.skin_queue.instances.view_of(),
+        st.skin_queue.runs.view_of()) == 1u64
+    assert Host.canvas_arm_base(sh.host_handle(), SKIN_W.to_u32(), SKIN_H.to_u32(), 1.0, blank, 0u32, 0u32, 1u32,
+        blank, blank, 0u32) == 1u64
+    assert Host.canvas_try_batch(quads, st.tris.view_of(), images, other, picture) == 1u64
+    if Host.canvas_finish() == 0u64 { return .None }
+    let bytes = SKIN_W * SKIN_H * 4
+    let bgra = std.buf.filled<u8>(bytes, 0u8)
+    let sl = std.buf.slice_mut<u8>(mut bgra, 0, bytes)
+    assert Host.canvas_read_bgra(mut sl, SKIN_W.to_u32(), SKIN_H.to_u32()) == 1u64
+    .Some(move bgra)
+}
+
+priv fn skin_rgb(bgra: buf<u8>, x: u64, y: u64) -> (bool, bool, bool) {
+    let o = (y * SKIN_W + x) * 4
+    (std.buf.get<u8>(bgra, o + 2) > 200u8, std.buf.get<u8>(bgra, o + 1) > 200u8, std.buf.get<u8>(bgra, o) > 200u8)
+}
+
+test "bloodshot.stage: queued skin draws take one marker each and clear with the frame" {
+    let st = skin_stage()
+    let none: [SkinBone; 0] = []
+    let one = [SkinInstance { bone_offset: 0u32, base_z: 0u16, boil_step: 0u8, flags: 0u8 }]
+    skin_at(mut st, 1u64, 0.0, 0.0, 0u16)
+    skin_at(mut st, 1u64, 8.0, 0.0, 0u16)
+    assert st.tris.len() == 2 && st.skin_queue.runs.len() == 2 && st.skin_queue.bones.len() == 2
+    assert st.skin_queue.runs[1].first_bone == 1u32 && st.needs_gpu_post() && run_marked(st.tris.view_of())
+    st.skin_draw(0u64, none, one, 0.0)
+    skin_at(mut st, 0u64, 0.0, 0.0, 0u16)
+    assert st.skin_queue.runs.len() == 2 && st.dropped == 2
+    st.begin()
+    assert st.skin_queue.runs.len() == 0 && st.skin_queue.bones.len() == 0 && !st.needs_gpu_post()
+}
+
+test "bloodshot.gpu: gpu_stage_skin draws skins, fills and strokes in painter order" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let red = skin_square_mesh(1.0, 0.0)
+        let yellow = skin_square_mesh(1.0, 1.0)
+        assert red != 0u64 && yellow != 0u64
+        defer Host.skin_mesh_release(red)
+        defer Host.skin_mesh_release(yellow)
+        let st = skin_stage()
+        skin_block(mut st, 0.0, 0.0, 64.0, 48.0, 0x0000ffu32)
+        skin_at(mut st, red, 8.0, 8.0, 3u16)
+        skin_at(mut st, yellow, 16.0, 8.0, 0u16)
+        skin_block(mut st, 28.0, 8.0, 40.0, 24.0, 0x00ff00u32)
+        skin_stroke(mut st, 20.0, 0xffff00ffu32)
+        skin_at(mut st, red, 44.0, 16.0, 0u16)
+        let .Some(bgra) = skin_frame(st, 0u64) else {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "skin frame"))
+        }
+        assert skin_rgb(bgra, 12, 12) == (true, false, false)
+        assert skin_rgb(bgra, 20, 12) == (true, true, false)
+        assert skin_rgb(bgra, 30, 12) == (false, true, false)
+        assert skin_rgb(bgra, 12, 20) == (true, false, true)
+        assert skin_rgb(bgra, 34, 20) == (true, false, true)
+        assert skin_rgb(bgra, 52, 20) == (true, false, false)
+        assert skin_rgb(bgra, 52, 40) == (false, false, true)
+        let marker = st.tris[2]
+        let down = std.simd.f32x2.from_array([0.0, 20.0])
+        st.tris[2] = ui.engine.TriInst { a: marker.a + down, b: marker.b + down, c: marker.c + down, ..marker }
+        let .Some(moved) = skin_frame(st, 0u64) else {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "moved skin frame"))
+        }
+        assert skin_rgb(moved, 12, 32) == (true, false, false)
+        assert skin_rgb(moved, 10, 12) == (false, false, true)
+        assert skin_frame(st, 1u64) is .None
+        assert c_last_error_str(HostErrorChannel.Canvas).contains("skin")
+    }
+}
+
+@derive(Copy)
+priv struct SkinnedFrame {
+    priv mesh: u64
+    priv layered: bool
+    priv pairs: u64
+}
+
+impl Painter for SkinnedFrame {
+    fn draw(rig: SkinnedFrame, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        stage.layered_tri_limit = .Some(20000u64)
+        if stage.tris.len() < 16384 { stage.tris.reserve(16384 - stage.tris.len()) }
+        if rig.layered { stage.layer_begin(v, bloodshot.gpu.LayerTransform {}) }
+        for _ in 0..rig.pairs { skin_block(mut stage, 0.0, 0.0, 64.0, 48.0, 0x0000ffu32) }
+        skin_at(mut stage, rig.mesh, 8.0, 8.0, 0u16)
+        skin_block(mut stage, 16.0, 8.0, 32.0, 24.0, 0x00ff00u32)
+        if rig.layered { stage.layer_end(v) }
+        v.end(move root)
+    }
+}
+
+test "bloodshot.gpu: captured base passes and layers draw queued skins" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host, TextHost } {
+        let mesh = skin_square_mesh(1.0, 0.0)
+        assert mesh != 0u64
+        defer Host.skin_mesh_release(mesh)
+        let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale: BackingScale.OneX,
+            ..CanvasSpec.hd1080p60() }
+        for layered in [false, true] {
+            for pairs in [0u64, 4200u64] {
+                let scene = Scene<SkinnedFrame> {
+                    title: "Skins", spec, duration_ns: ms(100), rig: SkinnedFrame { mesh, layered, pairs }
+                    tl: CompiledTimeline.empty(ms(100))
+                    audio: []
+                }
+                let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+                defer sh.close()
+                let h = EvalHarness.new(scene)
+                h.frame(scene, 0)
+                let post = PostScratch.new()
+                let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+                let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+                capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+                assert skin_rgb(pixels, 12, 12) == (true, false, false)
+                assert skin_rgb(pixels, 20, 12) == (false, true, false)
+            }
+        }
+    }
+}

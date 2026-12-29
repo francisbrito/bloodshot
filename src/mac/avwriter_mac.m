@@ -14,6 +14,7 @@
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
 #import "avwriter_internal.h"
+#import "canvas_internal.h"
 #import "media_shared.h"
 
 #import <VideoToolbox/VideoToolbox.h>
@@ -96,7 +97,9 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
             return 0uLL;
         }
 
-        dispatch_queue_t io_q = dispatch_queue_create("bloodshot.avwriter", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t util_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        dispatch_queue_t io_q = dispatch_queue_create("bloodshot.avwriter", util_attr);
+        dispatch_queue_t enc_q = dispatch_queue_create("bloodshot.avwriter.encode", util_attr);
         const int64_t timeout_ns = bs_av_timeout_ns();
         NSNumber *bitrate = spec->video_bitrate_kbps ? @((uint64_t)spec->video_bitrate_kbps * 1000uLL) : nil;
         NSDictionary *encoder_spec = nil;
@@ -243,12 +246,31 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
             discard_output(writer, out_path, false);
             return 0uLL;
         }
+        uint32_t max_if = bs_capture_max_in_flight();
+        if (max_if < 1u) max_if = 1u;
+        if (max_if > BS_AV_RING_MAX) max_if = BS_AV_RING_MAX;
+        CVMetalTextureCacheRef tex_cache = NULL;
+        id<MTLDevice> mtl_dev = bs_metal_device();
+        if (mtl_dev) {
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, mtl_dev, NULL, &tex_cache);
+        }
         s->width = spec->width;
         s->height = spec->height;
         s->fps = spec->fps;
         s->straight_alpha = spec->transparent;
+        s->deep = spec->deep;
         s->output = spec->output;
         s->io_queue = io_q;
+        s->encode_queue = enc_q;
+        s->encode_group = dispatch_group_create();
+        s->in_flight_sem = dispatch_semaphore_create((long)max_if);
+        s->tex_cache = tex_cache;
+        s->max_in_flight = max_if;
+        s->stage_slot = 0u;
+        s->staged_idx = 0u;
+        s->has_staged = false;
+        s->capture_frame_ix = 0u;
+        atomic_init(&s->async_failed, false);
         s->timeout_ns = timeout_ns;
         s->writer = writer;
         s->piece = piece;
@@ -297,13 +319,14 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_open_with_bitrate(
     const bool draft = (codec_id & BS_AV_CODEC_DRAFT) != 0uLL;
     const bool deep = (codec_id & BS_AV_CODEC_DEEP) != 0uLL;
     const bool as_piece = (codec_id & BS_AV_CODEC_PIECE) != 0uLL;
+    const bool nv12 = (codec_id & BS_AV_CODEC_NV12) != 0uLL;
     const bool is_transparent = transparent != 0uLL;
-    codec_id &= ~(BS_AV_CODEC_AUTO_GUI | BS_AV_CODEC_DRAFT | BS_AV_CODEC_DEEP | BS_AV_CODEC_PIECE);
+    codec_id &= ~(BS_AV_CODEC_AUTO_GUI | BS_AV_CODEC_DRAFT | BS_AV_CODEC_DEEP | BS_AV_CODEC_PIECE | BS_AV_CODEC_NV12);
     if (as_piece && (codec_id > 1uLL || audio_len)) { bs_av_set_error("a video piece is silent H.264 or HEVC"); return 0uLL; }
     if (codec_id > 2uLL) { bs_av_set_error("unsupported AVAssetWriter codec_id"); return 0uLL; }
     static const BsOutput native[] = { BS_OUT_420_8, BS_OUT_420_10, BS_OUT_444_16 };
-    const BsOutput output = deep ? native[codec_id] : BS_OUT_BGRA8;
-    if (deep && codec_id != 2uLL && ((width | height) & 1uLL)) {
+    const BsOutput output = deep ? native[codec_id] : (nv12 && codec_id <= 1uLL && !is_transparent ? BS_OUT_420_8 : BS_OUT_BGRA8);
+    if ((deep || nv12) && codec_id != 2uLL && ((width | height) & 1uLL)) {
         bs_av_set_error("4:2:0 video needs an even width and height");
         return 0uLL;
     }
@@ -468,9 +491,51 @@ void bs_av_attach_bt709(CVPixelBufferRef pb) {
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 }
 
+static void bgra_to_nv12_cpu(const uint8_t *bgra, uint8_t *y_dst, size_t y_stride,
+                             uint8_t *uv_dst, size_t uv_stride, uint32_t w, uint32_t h) {
+    const uint32_t cw = w >> 1u;
+    const uint32_t ch = h >> 1u;
+    for (uint32_t by = 0; by < ch; ++by) {
+        uint8_t *uv_row = uv_dst + (size_t)by * uv_stride;
+        for (uint32_t bx = 0; bx < cw; ++bx) {
+            const uint32_t ox = bx * 2u;
+            float cb = 0.0f, cr = 0.0f;
+            for (uint32_t j = 0; j < 2u; ++j) {
+                const uint32_t py = by * 2u + j;
+                const uint8_t *row = bgra + (size_t)py * (size_t)w * 4u;
+                uint8_t *y_row = y_dst + (size_t)py * y_stride;
+                for (uint32_t k = 0; k < 2u; ++k) {
+                    const uint8_t *p = row + (size_t)(ox + k) * 4u;
+                    const float b = (float)p[0] * (1.0f / 255.0f);
+                    const float g = (float)p[1] * (1.0f / 255.0f);
+                    const float r = (float)p[2] * (1.0f / 255.0f);
+                    const float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    float yv = roundf(16.0f + 219.0f * y);
+                    if (yv < 16.0f) yv = 16.0f;
+                    if (yv > 235.0f) yv = 235.0f;
+                    y_row[ox + k] = (uint8_t)yv;
+                    cb += 0.25f * ((b - y) * (1.0f / 1.8556f));
+                    cr += 0.25f * ((r - y) * (1.0f / 1.5748f));
+                }
+            }
+            float cbv = roundf(128.0f + 224.0f * cb);
+            float crv = roundf(128.0f + 224.0f * cr);
+            if (cbv < 16.0f) cbv = 16.0f;
+            if (cbv > 240.0f) cbv = 240.0f;
+            if (crv < 16.0f) crv = 16.0f;
+            if (crv > 240.0f) crv = 240.0f;
+            uv_row[bx * 2u] = (uint8_t)cbv;
+            uv_row[bx * 2u + 1u] = (uint8_t)crv;
+        }
+    }
+}
+
 BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_t *bgra, uint64_t bgra_len) {
+    if (bs_yuv420_is_handle(handle)) {
+        return bs_yuv420_write_bgra_async(handle, bgra, bgra_len) ? 1uLL : 0uLL;
+    }
     BsAvWriter *s = bs_av_slot_acquire(handle);
-    if (!s || s->failed || !bgra || s->output != BS_OUT_BGRA8) {
+    if (!s || s->failed || !bgra || s->deep || (s->output != BS_OUT_BGRA8 && s->output != BS_OUT_420_8)) {
         bs_av_slot_release(s);
         bs_av_set_error("invalid AVAssetWriter handle or buffer in write_frame, or an encoder of canvas frames");
         return 0uLL;
@@ -491,6 +556,30 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_
             s->failed = true;
             NSString *msg = [NSString stringWithFormat:@"CVPixelBufferLockBaseAddress failed (CVReturn=%d)", (int)cvr];
             bs_av_set_error(msg.UTF8String);
+        } else if (pb && s->output == BS_OUT_420_8) {
+            uint8_t *y_dst = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+            uint8_t *uv_dst = (uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+            const size_t y_bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+            const size_t uv_bpr = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+            const bool valid = CVPixelBufferIsPlanar(pb) && y_dst && uv_dst && y_bpr >= s->width && uv_bpr >= s->width;
+            if (!valid) {
+                s->failed = true; bs_av_set_error("AVAssetWriter NV12 pixel buffer has invalid layout");
+            } else {
+                bgra_to_nv12_cpu(bgra, y_dst, y_bpr, uv_dst, uv_bpr, s->width, s->height);
+            }
+            const CVReturn ucvr = CVPixelBufferUnlockBaseAddress(pb, 0);
+            if (valid && ucvr != kCVReturnSuccess) {
+                s->failed = true;
+                NSString *msg = [NSString stringWithFormat:@"CVPixelBufferUnlockBaseAddress failed (CVReturn=%d)", (int)ucvr];
+                bs_av_set_error(msg.UTF8String);
+            } else if (valid) {
+                bs_av_attach_bt709(pb);
+                CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
+                                      kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+                CVBufferSetAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey,
+                                      kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+                ok = bs_av_append_frame(s, pb, pts, @"AVAssetWriter appendPixelBuffer failed");
+            }
         } else if (pb) {
             uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
             const size_t dst_bpr = CVPixelBufferGetBytesPerRow(pb);
@@ -546,12 +635,19 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_av_finish(uint64_t handle) {
+    if (bs_yuv420_is_handle(handle)) {
+        bool pipe_ok = false;
+        if (bs_yuv420_close(handle, false, &pipe_ok)) return pipe_ok ? 1uLL : 0uLL;
+        return 0uLL;
+    }
     if (bs_raw_capture_close(handle)) return 1;
     BsAvWriter *s = bs_av_slot_retire(handle);
     if (!s) {
         bs_av_set_error("invalid AVAssetWriter handle in finish");
         return 0uLL;
     }
+    bs_av_drain_async(s);
+    if (atomic_load(&s->async_failed)) s->failed = true;
     bs_av_capture_release(s);
     bool ok = false;
     @autoreleasepool {
@@ -564,7 +660,6 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_finish(uint64_t handle) {
         }
         CMTime max_dur = CMTimeMake(s->frame_ix, (int32_t)s->fps);
         if (s->failed || s->timed_out || !bs_av_audio_pump(s, max_dur, true)) {
-            // The failure that broke the session is the last error: keep it, and write no file.
             discard_output(s->writer, s->output_path, s->timed_out);
         } else {
             const char *env_ms = getenv("BLOODSHOT_AV_TIMEOUT_MS");
@@ -574,7 +669,6 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_finish(uint64_t handle) {
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             AVAssetWriter *w = s->writer;
             dispatch_async(s->io_queue, ^{
-                // Bound the movie edit list independently of the packet durations.
                 if (max_dur.value > 0 && w.status == AVAssetWriterStatusWriting) {
                     [w endSessionAtSourceTime:max_dur];
                 }
@@ -602,9 +696,11 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_finish(uint64_t handle) {
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_av_abort(uint64_t handle) {
-    if (bs_raw_capture_close(handle)) return 1;
+    if (bs_raw_capture_abort(handle)) return 1;
     BsAvWriter *s = bs_av_slot_retire(handle);
     if (!s) return 0uLL;
+    atomic_store(&s->async_failed, true);
+    bs_av_drain_async(s);
     bs_av_capture_release(s);
     @autoreleasepool {
         discard_output(s->writer, s->output_path, s->timed_out);

@@ -133,6 +133,14 @@ BLOODSHOT_EXPORT void bloodshot_canvas_4x_flush(
 ) {
     UI_HOST_BORROW(UiMetal, m, &g_4x, handle);
     if (!m || (nq | nt | ni | nr | ns | nm | nc) > UINT32_MAX) return;
+    if (tris && (bs_tris_stencilled(tris, nt) || bs_tris_queued(tris, nt))) {
+        pthread_mutex_lock(&bs_cv_mu);
+        bs_cv_fail("stencil triangles, queued strokes and queued skins are not supported by the 4x canvas");
+        g_cv.step_ok = false;
+        g_cv.mode = BS_CV_IDLE;
+        pthread_mutex_unlock(&bs_cv_mu);
+        return;
+    }
     @autoreleasepool {
         pthread_mutex_lock(&bs_cv_mu);
         if (handle != g_replay.owner) {

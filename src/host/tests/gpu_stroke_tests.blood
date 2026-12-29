@@ -1,0 +1,275 @@
+namespace bloodshot
+
+priv const STROKE_W: u64 = 64
+priv const STROKE_H: u64 = 48
+
+priv fn stroke_stage() -> Stage {
+    let st = Stage.new(CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) })
+    st.begin()
+    st
+}
+
+priv fn stroke_line(mut st: Stage, y: f32, rgba: u32, style: u32, amp: f32, step: u32) {
+    let pts: Vec<StrokePoint> = []
+    for i in 0..9 {
+        pts.push(StrokePoint {
+            x: 4.0 + 7.0 * i.to_f32(), y, radius: 5.0f32.to_f16(), pad: 0u16, color: rgba, stroke_id: 0u32, arc_len: 0.0
+        })
+    }
+    st.stroke_points(pts.view_of(), style, amp, step)
+}
+
+priv fn stroke_block(mut st: Stage, x0: f32, x1: f32, rgb: u32) {
+    let ink = ui.Color.from_rgb(rgb, 1.0)
+    st.tri(ui.engine.tri_solid(x0, 0.0, x1, 0.0, x1, 48.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+    st.tri(ui.engine.tri_solid(x0, 0.0, x1, 48.0, x0, 48.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+}
+
+priv fn stroke_frame(st: Stage, other: u64) -> Option<buf<u8>> needs { ui.WindowHost, Host } {
+    let sh = ui.Window.open(1.0, 1.0, "stroke", ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    defer sh.close()
+    let blank: [f32; 0] = []
+    let quads: [ui.engine.QuadInst; 0] = []
+    let images: [ui.engine.ImageInst; 0] = []
+    let picture: [u64; 3] = [0; 3]
+    assert Host.canvas_begin(0u64, 0u32, 0.0, 0u32) == 1u64
+    assert Host.canvas_strokes(st.stroke_queue.points.view_of(), st.stroke_queue.runs.view_of()) == 1u64
+    assert Host.canvas_arm_base(sh.host_handle(), STROKE_W.to_u32(), STROKE_H.to_u32(), 1.0, blank, 0u32, 0u32, 1u32,
+        blank, blank, 0u32) == 1u64
+    assert Host.canvas_try_batch(quads, st.tris.view_of(), images, other, picture) == 1u64
+    if Host.canvas_finish() == 0u64 { return .None }
+    let bytes = STROKE_W * STROKE_H * 4
+    let bgra = std.buf.filled<u8>(bytes, 0u8)
+    let sl = std.buf.slice_mut<u8>(mut bgra, 0, bytes)
+    assert Host.canvas_read_bgra(mut sl, STROKE_W.to_u32(), STROKE_H.to_u32()) == 1u64
+    .Some(move bgra)
+}
+
+priv fn stroke_drawn(st: Stage) -> buf<u8> needs { ui.WindowHost, Host } fails { Error } {
+    let .Some(bgra) = stroke_frame(st, 0u64) else {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "stroke frame"))
+    }
+    bgra
+}
+
+priv fn stroke_red(bgra: buf<u8>, x: u64, y: u64) -> u8 { std.buf.get<u8>(bgra, (y * STROKE_W + x) * 4 + 2) }
+
+priv fn stroke_green(bgra: buf<u8>, x: u64, y: u64) -> u8 { std.buf.get<u8>(bgra, (y * STROKE_W + x) * 4 + 1) }
+
+priv fn stroke_differs(a: buf<u8>, b: buf<u8>) -> bool {
+    for i in 0..(STROKE_W * STROKE_H * 4) {
+        if std.buf.get<u8>(a, i) != std.buf.get<u8>(b, i) { return true }
+    }
+    false
+}
+
+priv fn stroke_boiled(amp: f32, step: u32) -> buf<u8> needs { ui.WindowHost, Host } fails { Error } {
+    let st = stroke_stage()
+    stroke_line(mut st, 24.0, 0xff0000ffu32, STROKE_SMOOTH, amp, step)
+    stroke_drawn(st)?
+}
+
+test "bloodshot.stroke: queued runs share one marker triangle and split on order, style and overflow" {
+    let st = stroke_stage()
+    stroke_line(mut st, 10.0, 0xff0000ffu32, STROKE_CRAYON, 0.0, 0u32)
+    stroke_line(mut st, 20.0, 0xff0000ffu32, STROKE_CRAYON, 0.0, 0u32)
+    assert st.tris.len() == 1 && st.stroke_queue.runs.len() == 1 && st.stroke_queue.points.len() == 18
+    assert st.stroke_queue.points[0].stroke_id != st.stroke_queue.points[9].stroke_id
+    assert st.stroke_queue.points[8].arc_len == 56.0 && st.needs_gpu_post()
+    stroke_line(mut st, 30.0, 0xff0000ffu32, STROKE_PENCIL, 0.0, 0u32)
+    stroke_block(mut st, 0.0, 8.0, 0x00ff00u32)
+    stroke_line(mut st, 40.0, 0xff0000ffu32, STROKE_PENCIL, 0.0, 0u32)
+    assert st.tris.len() == 5 && st.stroke_queue.runs.len() == 3 && st.dropped == 0
+    stroke_line(mut st, 40.0, 0xff0000ffu32, 3u32, 0.0, 0u32)
+    assert st.stroke_queue.runs.len() == 3 && st.dropped == 1
+    st.begin()
+    assert st.stroke_queue.runs.len() == 0 && st.stroke_queue.points.len() == 0 && !st.needs_gpu_post()
+}
+
+test "bloodshot.gpu: crayon and pencil strokes draw with grain in painter order" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        for style in [STROKE_PENCIL, STROKE_CRAYON] {
+            let st = stroke_stage()
+            stroke_line(mut st, 24.0, 0xff0000ffu32, style, 0.0, 0u32)
+            let bgra = stroke_drawn(st)?
+            let lit: u64 = 0
+            let low: u8 = 255u8
+            let high: u8 = 0u8
+            for x in 8..56 {
+                for y in 22..27 {
+                    let r = stroke_red(bgra, x, y)
+                    if r > 100u8 { lit += 1 }
+                    if r < low { low = r }
+                    if r > high { high = r }
+                }
+                assert stroke_red(bgra, x, 6) == 0u8 && stroke_red(bgra, x, 42) == 0u8
+            }
+            assert lit > 120 && high > low + 20u8
+        }
+        let over = stroke_stage()
+        stroke_block(mut over, 0.0, 64.0, 0x00ff00u32)
+        stroke_line(mut over, 24.0, 0xff0000ffu32, STROKE_SMOOTH, 0.0, 0u32)
+        stroke_block(mut over, 32.0, 64.0, 0x00ff00u32)
+        let bgra = stroke_drawn(over)?
+        assert stroke_red(bgra, 16, 24) >= 250u8 && stroke_green(bgra, 16, 24) <= 5u8
+        assert stroke_red(bgra, 48, 24) <= 5u8 && stroke_green(bgra, 48, 24) >= 250u8
+        assert stroke_green(bgra, 16, 6) >= 250u8
+    }
+}
+
+test "bloodshot.gpu: runs past 8192 keep their own points" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let st = stroke_stage()
+        st.layered_tri_limit = .Some(32768u64)
+        st.tris.reserve(32768)
+        for _ in 0..8200 {
+            stroke_line(mut st, 200.0, 0xff00ff00u32, STROKE_SMOOTH, 0.0, 0u32)
+            st.tri(ui.engine.tri_zero())
+        }
+        stroke_line(mut st, 24.0, 0xff0000ffu32, STROKE_SMOOTH, 0.0, 0u32)
+        assert st.stroke_queue.runs.len() == 8201 && st.stroke_queue.points.len() > 65536 && st.dropped == 0
+        let bgra = stroke_drawn(st)?
+        assert stroke_red(bgra, 32, 24) >= 250u8 && stroke_green(bgra, 32, 24) <= 5u8
+    }
+}
+
+test "bloodshot.gpu: stroke boil is deterministic per step and follows the marker transform" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let still = stroke_boiled(0.0, 0u32)?
+        let boiled = stroke_boiled(3.0, 1u32)?
+        let again = stroke_boiled(3.0, 1u32)?
+        let next = stroke_boiled(3.0, 2u32)?
+        assert !stroke_differs(boiled, again)
+        assert stroke_differs(still, boiled) && stroke_differs(boiled, next)
+        let st = stroke_stage()
+        stroke_line(mut st, 12.0, 0xff0000ffu32, STROKE_SMOOTH, 0.0, 0u32)
+        let marker = st.tris[0]
+        let down = std.simd.f32x2.from_array([0.0, 24.0])
+        st.tris[0] = ui.engine.TriInst { a: marker.a + down, b: marker.b + down, c: marker.c + down, ..marker }
+        let moved = stroke_drawn(st)?
+        assert stroke_red(moved, 32, 36) >= 250u8 && stroke_red(moved, 32, 12) == 0u8
+        assert stroke_frame(st, 1u64) is .None
+        assert c_last_error_str(HostErrorChannel.Canvas).contains("stroke")
+    }
+}
+
+@derive(Copy)
+priv struct StrokedLayer { y: f32 }
+
+impl Painter for StrokedLayer {
+    fn draw(rig: StrokedLayer, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform {})
+        stroke_line(mut stage, rig.y, 0xff0000ffu32, STROKE_CRAYON, 0.0, 0u32)
+        stage.layer_end(v)
+        v.end(move root)
+    }
+}
+
+test "bloodshot.gpu: a layer holding only strokes reaches the captured frame" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale: BackingScale.OneX,
+            ..CanvasSpec.hd1080p60() }
+        let scene = Scene<StrokedLayer> {
+            title: "Strokes", spec, duration_ns: ms(100), rig: StrokedLayer { y: 24.0 }
+            tl: CompiledTimeline.empty(ms(100))
+            audio: []
+        }
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        h.frame(scene, 0)
+        let post = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+        let lit: u64 = 0
+        for x in 8..56 {
+            if stroke_red(pixels, x, 24) > 100u8 { lit += 1 }
+        }
+        assert lit > 24
+    }
+}
+
+priv const OVERSIZED_PAIRS: u64 = 2500
+
+priv fn stroke_tiles(mut st: Stage, x0: f32, x1: f32, rgb: u32) {
+    for _ in 0..OVERSIZED_PAIRS { stroke_block(mut st, x0, x1, rgb) }
+}
+
+@derive(Copy)
+priv struct OversizedStrokes {
+    priv layered: bool
+    priv limit: Option<u64>
+}
+
+impl Painter for OversizedStrokes {
+    fn draw(rig: OversizedStrokes, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        stage.layered_tri_limit = rig.limit
+        if stage.tris.len() < 16384 { stage.tris.reserve(16384 - stage.tris.len()) }
+        if rig.layered { stage.layer_begin(v, bloodshot.gpu.LayerTransform {}) }
+        stroke_tiles(mut stage, 0.0, 64.0, 0x00ff00u32)
+        stroke_line(mut stage, 14.0, 0xff0000ffu32, STROKE_CRAYON, 0.0, 0u32)
+        stroke_tiles(mut stage, 32.0, 64.0, 0x0000ffu32)
+        stroke_line(mut stage, 34.0, 0xff0000ffu32, STROKE_PENCIL, 0.0, 0u32)
+        if rig.layered { stage.layer_end(v) }
+        v.end(move root)
+    }
+}
+
+priv fn oversized_scene(rig: OversizedStrokes) -> Scene<OversizedStrokes> {
+    let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale: BackingScale.OneX,
+        ..CanvasSpec.hd1080p60() }
+    Scene<OversizedStrokes> {
+        title: "Oversized strokes", spec, duration_ns: ms(100), rig
+        tl: CompiledTimeline.empty(ms(100))
+        audio: []
+    }
+}
+
+priv fn oversized_frame(rig: OversizedStrokes) -> buf<u8> needs { ui.WindowHost, Host } fails { Error } {
+    let scene = oversized_scene(rig)
+    let spec = scene.spec
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    h.frame(scene, 0)
+    assert h.stage.tris.len() > 8192 && h.stage.dropped == 0
+    let post = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+    pixels
+}
+
+priv fn stroke_count(bgra: buf<u8>, x0: u64, x1: u64, y: u64) -> u64 {
+    let lit: u64 = 0
+    for x in x0..x1 {
+        for row in (y - 2)..(y + 3) {
+            if stroke_red(bgra, x, row) > 100u8 { lit += 1 }
+        }
+    }
+    lit
+}
+
+test "bloodshot.gpu: oversized layers and base passes interleave strokes with fills in one pass" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host, TextHost } {
+        for layered in [true, false] {
+            let rig = OversizedStrokes { layered, limit: .Some(20000u64) }
+            let bgra = oversized_frame(rig)?
+            assert stroke_count(bgra, 8, 28, 14) > 50
+            assert stroke_count(bgra, 36, 56, 14) == 0
+            assert stroke_count(bgra, 8, 28, 34) > 50 && stroke_count(bgra, 36, 56, 34) > 50
+            assert stroke_green(bgra, 16, 44) >= 250u8 && stroke_green(bgra, 48, 44) <= 5u8
+            let report = verify_picture(oversized_scene(rig), ui.OutlineText {}, VerifyConfig.default())?
+            assert report.gpu_cap_exceeded == 0
+        }
+    }
+}

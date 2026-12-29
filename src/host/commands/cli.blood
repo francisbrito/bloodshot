@@ -272,12 +272,21 @@ priv fn run_cli_render<Rig: Painter>(
         Option.Some(pf) => pf
         Option.None => format_from_path(render_path)
     }
+    if opts_cli.max_in_flight > 3 {
+        fail err(ErrorKind.Cli, "--max-in-flight must be 0 (auto) or in 1..=3")
+    }
+    if opts_cli.pace_us > 1_000_000 {
+        fail err(ErrorKind.Cli, "--pace-us must be in 0..=1000000")
+    }
     let ropts = RenderOptions {
+        hold_frames: std.num.min<u64>(opts_cli.hold_frames, 255).to_u8()
         format: fmt
         backend
         crf: std.num.min<u64>(crf, 51).to_u8()
         print_roll: resolved.print_roll
         film_grain: std.num.min<u64>(opts_cli.film_grain, 50).to_u8()
+        max_in_flight: opts_cli.max_in_flight.to_u8()
+        pace_us: opts_cli.pace_us.to_u32()
         transparent: opts_cli.transparent
         verify_before_render: !resolved.no_verify
         check_lufs: !no_audio

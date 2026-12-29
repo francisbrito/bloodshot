@@ -53,9 +53,17 @@ enum {
 struct QuadInst;
 struct TriInst;
 enum { BS_UI_OVERLAY = 4 }; // ui.QUAD_OVERLAY, also used by triangles
+enum { BS_TRI_STENCIL_WRITE = 1u << 16, BS_TRI_STENCIL_TEST = 1u << 17, BS_TRI_STENCIL_MASK = 3u << 16 };
+static const uint32_t BS_TRI_STROKE_RUN = 1u << 31;
+static const uint32_t BS_TRI_SKIN_RUN = 1u << 30;
+static const uint32_t BS_TRI_QUEUED_RUN = 3u << 30;
+bool bs_tris_stencilled(const struct TriInst *tris, uint64_t count);
+bool bs_tris_queued(const struct TriInst *tris, uint64_t count);
+bool bs_stroke_draw(id<MTLRenderCommandEncoder> enc, id<MTLDevice> device, uint32_t run, const struct TriInst *marker,
+                    float z_ndc, char *err, size_t cap);
 bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
                      const struct QuadInst *quads, uint64_t nq, const struct TriInst *tris, uint64_t nt,
-                     char *err, size_t cap);
+                     float scale, char *err, size_t cap);
 
 // One oversized project mesh, serialized with the rest of the canvas.
 typedef struct {
@@ -63,11 +71,88 @@ typedef struct {
     id<MTLRenderPipelineState> pipeline;
     id<MTLCommandBuffer> draw;
     uint32_t count;
+    float scale;
 } BsLayerMesh;
 
 bool bs_mesh_upload(BsLayerMesh *mesh, const struct TriInst *tris, uint64_t count, float scale, char *err, size_t cap);
 bool bs_mesh_encode(BsLayerMesh *mesh, id<MTLCommandBuffer> cb, id<MTLTexture> target, char *err, size_t cap);
 bool bs_mesh_complete(BsLayerMesh *mesh, char *err, size_t cap);
+
+enum { BS_SKIN_RING_SLOTS = 3 };
+
+typedef struct {
+    float    pos_x;
+    float    pos_y;
+    _Float16 color[4];
+    uint8_t  bone_idx[4];
+    uint8_t  bone_weight[4];
+    uint16_t part_z;
+    uint16_t flags;
+} BsSkinRestVertex;
+
+typedef struct {
+    float m00, m01, tx;
+    float m10, m11, ty;
+} BsBone2x3;
+
+typedef struct {
+    uint32_t bone_offset;
+    uint16_t base_z;
+    uint8_t  boil_step;
+    uint8_t  flags;
+} BsCharInstanceHeader;
+
+typedef struct {
+    uint32_t total_z_steps;
+    uint32_t char_z_stride;
+    float    boil_amp;
+    uint32_t pad;
+} BsSkinDrawUniforms;
+
+typedef struct {
+    id<MTLBuffer> vertex_buf;
+    id<MTLBuffer> index_buf;
+    uint32_t vertex_count;
+    uint32_t opaque_index_count;
+    uint32_t blend_index_count;
+    uint32_t max_part_z;
+} BsSkinMesh;
+
+typedef struct {
+    id<MTLBuffer> bone_slots[BS_SKIN_RING_SLOTS];
+    id<MTLBuffer> header_slots[BS_SKIN_RING_SLOTS];
+    size_t bone_cap;
+    size_t header_cap;
+    uint32_t slot_cursor;
+} BsSkinRing;
+
+bool bs_skin_mesh_upload(BsSkinMesh *mesh, id<MTLDevice> device, id<MTLCommandQueue> queue,
+                         const BsSkinRestVertex *verts, uint32_t vertex_count,
+                         const uint32_t *opaque_indices, uint32_t opaque_index_count,
+                         const uint32_t *blend_indices, uint32_t blend_index_count,
+                         uint32_t max_part_z, char *err, size_t cap);
+bool bs_skin_ring_write(BsSkinRing *ring, id<MTLDevice> device,
+                        const BsBone2x3 *bones, size_t bone_count,
+                        const BsCharInstanceHeader *headers, size_t char_count,
+                        uint32_t *out_slot, char *err, size_t cap);
+bool bs_skin_encode(const BsSkinMesh *mesh, const BsSkinRing *ring, uint32_t slot,
+                    uint32_t char_count, float boil_amp,
+                    id<MTLCommandBuffer> cb, id<MTLTexture> target,
+                    char *err, size_t cap);
+
+typedef struct {
+    const BsSkinMesh *mesh;
+    id<MTLBuffer> bone_buf, header_buf;
+    const BsBone2x3 *bones;
+    const BsCharInstanceHeader *headers;
+    size_t bone_bytes, header_bytes;
+    BsSkinDrawUniforms uniforms;
+    uint32_t instance_count;
+    MTLScissorRect scissor;
+} BsSkinDraw;
+
+bool bs_skin_prepare(uint32_t run, const struct TriInst *marker, float scale, uint32_t width, uint32_t height,
+                     BsSkinDraw *out, char *err, size_t cap);
 
 // `flags` of one shutter sub-frame (`bs_blur_encode_step`, `bloodshot_canvas_begin`).
 enum {
@@ -274,6 +359,9 @@ typedef struct {
     bool linear, linear_receipt, av_linear_receipt, negative_ready, film_ready, film_graded;
     BsDualTex frame;               // the picture so far
     BsDualTex alt;                 // the next pass's output, swapped with `frame`
+    BsDualTex frame_ring[3];
+    BsDualTex alt_ring[3];
+    uint32_t ring_idx;
     BsDualTex layer;               // a layer with its own ShaderStamps
     id<MTLTexture> film;           // a deep canvas's picture so far: linear, premultiplied, 0..1
     id<MTLTexture> film_layer;     // the layer being laid on it, decoded
@@ -483,6 +571,7 @@ void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *m
 
 id<MTLCommandBuffer> bs_cv_take_batch_locked(void);
 bool bs_cv_submit_locked(void);
+bool bs_cv_submit_async_locked(uint64_t av_handle);
 void bs_cv_discard_locked(void);
 void bs_cv_reset_replay(bool release);
 void bs_cv_replay_owner(uint64_t host, uint32_t width, uint32_t height, uint32_t tails);
@@ -499,12 +588,16 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
 bool bs_av_encode_straight(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<MTLTexture> dst_unorm,
                            bool need_buf_barrier, char *err_buf, size_t err_cap);
 
-// Converts a finished BGRA8Unorm frame to tightly packed BT.709 limited-range planar YUV420P.
 bool bs_av_encode_yuv420p(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<MTLBuffer> dst_yuv,
                           uint32_t w, uint32_t h, uint32_t frame_ix, bool need_buf_barrier,
                           char *err_buf, size_t err_cap);
+bool bs_av_encode_nv12(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<MTLTexture> dst_y,
+                       id<MTLTexture> dst_uv, uint32_t w, uint32_t h, uint32_t frame_ix,
+                       bool need_buf_barrier, char *err_buf, size_t err_cap);
 bool bs_yuv420_stage(uint64_t handle, BsAvTarget *target);
 bool bs_yuv420_mark(uint64_t handle, bool ok);
+bool bs_av_attach_cb(uint64_t av_handle, id<MTLCommandBuffer> cb);
+bool bs_av_is_async_handle(uint64_t av_handle);
 
 // Seeds (verify=false, alpha 0) or checks (verify=true, alpha 255) the four corner pixels of a
 // staged opaque 1-mip BGRA8 AVAssetWriter pixel buffer to catch a missed or partial linear resolve.

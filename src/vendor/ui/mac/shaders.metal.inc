@@ -486,6 +486,255 @@ fragment float4 tri_fs(
     return col;
 }
 
+struct TriHwVOut {
+    float4 pos   [[position]];
+    half4  color;
+};
+
+struct TriHwBlendVOut {
+    float4 pos   [[position]];
+    half4  color;
+    uint   cix   [[flat]];
+};
+
+struct TriBlitVOut {
+    float4 pos [[position]];
+    float2 uv;
+};
+
+static inline bool tri_hw_is_opaque(device const TriInst &t) {
+    return t.ink_a.a >= 0.999h && t.ink_b.a >= 0.999h && t.ink_c.a >= 0.999h && t.meta.x == 0xFFFFFFFFu;
+}
+
+static inline TriHwVOut tri_hw_emit(device const TriInst &t, uint corner, uint tri_idx, uint total_tris, float2 viewport_pt) {
+    float2 pt = (corner == 0u) ? t.a : ((corner == 1u) ? t.b : t.c);
+    half4 col = (corner == 0u) ? t.ink_a : ((corner == 1u) ? t.ink_b : t.ink_c);
+    float2 ndc = to_ndc_pt(pt, viewport_pt);
+    float z = float(total_tris - tri_idx) / float(total_tris + 1u);
+    return TriHwVOut { float4(ndc, z, 1.0f), col };
+}
+
+vertex TriHwVOut tri_hw_vs(
+    uint vid [[vertex_id]],
+    device const TriInst *tris [[buffer(0)]],
+    constant FrameUniforms &u  [[buffer(1)]],
+    constant uint &total_tris  [[buffer(3)]]
+) {
+    uint tri_idx = vid / 3u;
+    uint corner = vid - tri_idx * 3u;
+    return tri_hw_emit(tris[tri_idx], corner, tri_idx, total_tris, u.viewport_pt);
+}
+
+vertex TriHwVOut tri_hw_indexed_vs(
+    uint vid [[vertex_id]],
+    device const TriInst *tris [[buffer(0)]],
+    constant FrameUniforms &u  [[buffer(1)]],
+    device const uint *indices [[buffer(2)]],
+    constant uint &total_tris  [[buffer(3)]]
+) {
+    uint slot = vid / 3u;
+    uint corner = vid - slot * 3u;
+    uint tri_idx = indices[slot];
+    return tri_hw_emit(tris[tri_idx], corner, tri_idx, total_tris, u.viewport_pt);
+}
+
+vertex TriHwVOut tri_hw_opaque_filter_vs(
+    uint vid [[vertex_id]],
+    device const TriInst *tris [[buffer(0)]],
+    constant FrameUniforms &u  [[buffer(1)]],
+    constant uint &total_tris  [[buffer(3)]]
+) {
+    uint tri_idx = vid / 3u;
+    uint corner = vid - tri_idx * 3u;
+    device const TriInst &t = tris[tri_idx];
+    if (!tri_hw_is_opaque(t)) {
+        return TriHwVOut { float4(2.0f, 2.0f, 2.0f, 1.0f), half4(0.0h) };
+    }
+    return tri_hw_emit(t, corner, tri_idx, total_tris, u.viewport_pt);
+}
+
+vertex TriHwBlendVOut tri_hw_blend_vs(
+    uint vid [[vertex_id]],
+    device const TriInst *tris [[buffer(0)]],
+    constant FrameUniforms &u  [[buffer(1)]],
+    constant uint &total_tris  [[buffer(3)]]
+) {
+    uint tri_idx = vid / 3u;
+    uint corner = vid - tri_idx * 3u;
+    device const TriInst &t = tris[tri_idx];
+    TriHwVOut v = tri_hw_emit(t, corner, tri_idx, total_tris, u.viewport_pt);
+    return TriHwBlendVOut { v.pos, v.color, t.meta.x };
+}
+
+vertex TriHwBlendVOut tri_hw_blend_indexed_vs(
+    uint vid [[vertex_id]],
+    device const TriInst *tris [[buffer(0)]],
+    constant FrameUniforms &u  [[buffer(1)]],
+    device const uint *indices [[buffer(2)]],
+    constant uint &total_tris  [[buffer(3)]]
+) {
+    uint slot = vid / 3u;
+    uint corner = vid - slot * 3u;
+    uint tri_idx = indices[slot];
+    device const TriInst &t = tris[tri_idx];
+    TriHwVOut v = tri_hw_emit(t, corner, tri_idx, total_tris, u.viewport_pt);
+    return TriHwBlendVOut { v.pos, v.color, t.meta.x };
+}
+
+vertex TriHwBlendVOut tri_hw_blend_filter_vs(
+    uint vid [[vertex_id]],
+    device const TriInst *tris [[buffer(0)]],
+    constant FrameUniforms &u  [[buffer(1)]],
+    constant uint &total_tris  [[buffer(3)]]
+) {
+    uint tri_idx = vid / 3u;
+    uint corner = vid - tri_idx * 3u;
+    device const TriInst &t = tris[tri_idx];
+    if (tri_hw_is_opaque(t)) {
+        return TriHwBlendVOut { float4(2.0f, 2.0f, 2.0f, 1.0f), half4(0.0h), 0xFFFFFFFFu };
+    }
+    TriHwVOut v = tri_hw_emit(t, corner, tri_idx, total_tris, u.viewport_pt);
+    return TriHwBlendVOut { v.pos, v.color, t.meta.x };
+}
+
+fragment half4 tri_hw_opaque_fs(TriHwVOut in [[stage_in]]) {
+    return in.color;
+}
+
+fragment half4 tri_hw_blend_fs(
+    TriHwBlendVOut in            [[stage_in]],
+    constant FrameUniforms &u    [[buffer(1)]],
+    device const ClipRect *clips [[buffer(2)]],
+    constant float2 &target_px   [[buffer(4)]]
+) {
+    half4 col = in.color;
+    if (in.cix != 0xFFFFFFFFu && in.cix < 16384u) {
+        float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+        float aa = 0.5f / max(u.scale, 1.0f);
+        col *= half(clip_coverage(clips[in.cix], pt, aa));
+    }
+    return col;
+}
+
+vertex TriBlitVOut tri_hw_blit_vs(uint vid [[vertex_id]]) {
+    float2 pos = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? -3.0f : 1.0f);
+    float2 uv = float2((vid == 1u) ? 2.0f : 0.0f, (vid == 2u) ? 2.0f : 0.0f);
+    return TriBlitVOut { float4(pos, 0.0f, 1.0f), uv };
+}
+
+fragment half4 tri_hw_blit_fs(TriBlitVOut in [[stage_in]], texture2d<half> src [[texture(0)]]) {
+    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    return src.sample(s, in.uv);
+}
+
+struct SkinRestVertex {
+    float        pos_x;
+    float        pos_y;
+    packed_half4 color;
+    uchar4       bone_idx;
+    uchar4       bone_weight;
+    ushort       part_z;
+    ushort       flags;
+};
+
+struct SkinBone2x3 {
+    float m00, m01, tx;
+    float m10, m11, ty;
+};
+
+struct SkinCharHeader {
+    uint   bone_offset;
+    ushort base_z;
+    uchar  boil_step;
+    uchar  flags;
+};
+
+struct SkinDrawUniforms {
+    uint  total_z_steps;
+    uint  char_z_stride;
+    float boil_amp;
+    uint  pad;
+};
+
+static inline TriHwVOut skin_hw_eval(
+    uint vid,
+    uint iid,
+    device const SkinRestVertex *verts,
+    constant FrameUniforms &u,
+    device const SkinBone2x3 *bones,
+    device const SkinCharHeader *headers,
+    constant SkinDrawUniforms &su
+) {
+    SkinRestVertex v = verts[vid];
+    SkinCharHeader hdr = headers[iid];
+    uint base = hdr.bone_offset;
+    float4 w = float4(v.bone_weight) * (1.0f / 255.0f);
+    float m00 = 0.0f, m01 = 0.0f, tx = 0.0f;
+    float m10 = 0.0f, m11 = 0.0f, ty = 0.0f;
+    if (w.x > 0.0f) {
+        SkinBone2x3 b = bones[base + uint(v.bone_idx.x)];
+        m00 += w.x * b.m00; m01 += w.x * b.m01; tx += w.x * b.tx;
+        m10 += w.x * b.m10; m11 += w.x * b.m11; ty += w.x * b.ty;
+    }
+    if (w.y > 0.0f) {
+        SkinBone2x3 b = bones[base + uint(v.bone_idx.y)];
+        m00 += w.y * b.m00; m01 += w.y * b.m01; tx += w.y * b.tx;
+        m10 += w.y * b.m10; m11 += w.y * b.m11; ty += w.y * b.ty;
+    }
+    if (w.z > 0.0f) {
+        SkinBone2x3 b = bones[base + uint(v.bone_idx.z)];
+        m00 += w.z * b.m00; m01 += w.z * b.m01; tx += w.z * b.tx;
+        m10 += w.z * b.m10; m11 += w.z * b.m11; ty += w.z * b.ty;
+    }
+    if (w.w > 0.0f) {
+        SkinBone2x3 b = bones[base + uint(v.bone_idx.w)];
+        m00 += w.w * b.m00; m01 += w.w * b.m01; tx += w.w * b.tx;
+        m10 += w.w * b.m10; m11 += w.w * b.m11; ty += w.w * b.ty;
+    }
+    float2 pt = float2(m00 * v.pos_x + m01 * v.pos_y + tx,
+                       m10 * v.pos_x + m11 * v.pos_y + ty);
+    if ((hdr.flags & 1u) != 0u && su.boil_amp > 0.0f) {
+        float amp = ((v.flags & 1u) != 0u) ? (su.boil_amp * 0.5f) : su.boil_amp;
+        float scale = sqrt(max(m00 * m00 + m10 * m10, m01 * m01 + m11 * m11));
+        uint h = (vid * 0x9e3779b1u) ^ (uint(hdr.boil_step) * 0x85ebca77u);
+        h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+        h = (h ^ (h >> 12u)) * 0x297a2d39u;
+        h = h ^ (h >> 15u);
+        float dx = float(h & 0xFFFFu) * (2.0f / 65535.0f) - 1.0f;
+        float dy = float((h >> 16u) & 0xFFFFu) * (2.0f / 65535.0f) - 1.0f;
+        pt += float2(dx, dy) * (amp * scale);
+    }
+    float2 ndc = to_ndc_pt(pt, u.viewport_pt);
+    uint z_idx = uint(hdr.base_z) * su.char_z_stride + uint(v.part_z);
+    float z = float(su.total_z_steps - z_idx) / float(su.total_z_steps + 1u);
+    return TriHwVOut { float4(ndc, z, 1.0f), half4(v.color) };
+}
+
+vertex TriHwVOut skin_hw_opaque_vs(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    device const SkinRestVertex *verts    [[buffer(0)]],
+    constant FrameUniforms &u             [[buffer(1)]],
+    device const SkinBone2x3 *bones       [[buffer(2)]],
+    device const SkinCharHeader *headers  [[buffer(3)]],
+    constant SkinDrawUniforms &su         [[buffer(4)]]
+) {
+    return skin_hw_eval(vid, iid, verts, u, bones, headers, su);
+}
+
+vertex TriHwBlendVOut skin_hw_blend_vs(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    device const SkinRestVertex *verts    [[buffer(0)]],
+    constant FrameUniforms &u             [[buffer(1)]],
+    device const SkinBone2x3 *bones       [[buffer(2)]],
+    device const SkinCharHeader *headers  [[buffer(3)]],
+    constant SkinDrawUniforms &su         [[buffer(4)]]
+) {
+    TriHwVOut v = skin_hw_eval(vid, iid, verts, u, bones, headers, su);
+    return TriHwBlendVOut { v.pos, v.color, 0xFFFFFFFFu };
+}
+
 vertex GlyphVOut glyph_vs(
     uint vid [[vertex_id]],
     uint iid [[instance_id]],
@@ -1085,4 +1334,248 @@ fragment FrostedFOut fs_frosted(
     out.color = float4(frosted * k, k);
     out.source = float4(0.0f, 0.0f, 0.0f, b.a);
     return out;
+}
+
+struct StrokeQuadVOut {
+    float4 pos       [[position]];
+    float2 p1        [[flat]];
+    float2 p2        [[flat]];
+    float2 t12       [[flat]];
+    float2 n12       [[flat]];
+    float2 b1        [[flat]];
+    float2 b2        [[flat]];
+    float4 geom      [[flat]];
+    float2 miter_cos [[flat]];
+    uint   cap_flags [[flat]];
+    half4  col1      [[flat]];
+    half4  col2      [[flat]];
+};
+
+static inline float4 stroke_decode_rgba8(uchar4 c) {
+    float3 sr = float3(c.rgb) * (1.0f / 255.0f);
+    return float4(
+        txb_srgb_decode(sr.r),
+        txb_srgb_decode(sr.g),
+        txb_srgb_decode(sr.b),
+        float(c.a) * (1.0f / 255.0f)
+    );
+}
+
+static inline float stroke_hash(int2 p) {
+    uint h = uint(p.x) * 374761393u ^ uint(p.y) * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 0xFFFFu) * (2.0f / 65535.0f) - 1.0f;
+}
+
+static inline float stroke_vnoise(float2 p) {
+    float2 fl = floor(p);
+    float2 f = p - fl;
+    float2 s = f * f * (3.0f - 2.0f * f);
+    int2 i = int2(fl);
+    float a = mix(stroke_hash(i), stroke_hash(i + int2(1, 0)), s.x);
+    float b = mix(stroke_hash(i + int2(0, 1)), stroke_hash(i + int2(1, 1)), s.x);
+    return mix(a, b, s.y);
+}
+
+static inline float stroke_fade(float a, float b, float x) {
+    float t = clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline float2 stroke_bisector(float2 ta, float2 tb, thread float &out_cos_half) {
+    float2 sum = ta + tb;
+    float slen = length(sum);
+    if (slen < 1e-4f) {
+        out_cos_half = 0.0f;
+        return tb;
+    }
+    float2 b = sum / slen;
+    out_cos_half = clamp(dot(tb, b), 0.0f, 1.0f);
+    return b;
+}
+
+static inline StrokePoint stroke_boil(StrokePoint p, constant StrokeQuadUniforms &su) {
+    if (su.boil_amp > 0.0f) {
+        float2 q = float2(p.arc_len / 22.0f, float(p.stroke_id % 1024u) * 17.31f + float(su.boil_step % 4096u) * 7.77f);
+        p.pos += su.boil_amp * float2(stroke_vnoise(q), stroke_vnoise(q + float2(53.1f, 91.7f)));
+    }
+    return p;
+}
+
+vertex StrokeQuadVOut stroke_quad_vs(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    device const StrokePoint *points [[buffer(0)]],
+    constant FrameUniforms &u        [[buffer(1)]],
+    constant StrokeQuadUniforms &su  [[buffer(2)]]
+) {
+    StrokeQuadVOut out;
+    if (su.point_count < 2u || iid + 1u >= su.point_count) {
+        out.pos = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return out;
+    }
+    StrokePoint P0 = stroke_boil(points[(iid > 0u) ? (iid - 1u) : 0u], su);
+    StrokePoint P1 = stroke_boil(points[iid], su);
+    StrokePoint P2 = stroke_boil(points[iid + 1u], su);
+    StrokePoint P3 = stroke_boil(points[(iid + 2u < su.point_count) ? (iid + 2u) : (su.point_count - 1u)], su);
+    if (P1.stroke_id != P2.stroke_id) {
+        out.pos = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return out;
+    }
+    bool is_start = (iid == 0u) || (P0.stroke_id != P1.stroke_id);
+    bool is_end = (iid + 2u >= su.point_count) || (P3.stroke_id != P2.stroke_id);
+    float2 seg = P2.pos - P1.pos;
+    float L = length(seg);
+    if (L < 1e-5f) {
+        out.pos = float4(2.0f, 2.0f, 2.0f, 1.0f);
+        return out;
+    }
+    float2 t12 = seg / L;
+    float2 n12 = float2(-t12.y, t12.x);
+
+    float cos1 = 1.0f;
+    float cos2 = 1.0f;
+    float2 b1 = t12;
+    float2 b2 = t12;
+    if (!is_start) {
+        float2 s01 = P1.pos - P0.pos;
+        float l01 = length(s01);
+        if (l01 > 1e-5f) {
+            b1 = stroke_bisector(s01 / l01, t12, cos1);
+        } else {
+            is_start = true;
+        }
+    }
+    if (!is_end) {
+        float2 s23 = P3.pos - P2.pos;
+        float l23 = length(s23);
+        if (l23 > 1e-5f) {
+            b2 = stroke_bisector(t12, s23 / l23, cos2);
+        } else {
+            is_end = true;
+        }
+    }
+
+    float r1 = max(float(P1.radius), 0.0f);
+    float r2 = max(float(P2.radius), 0.0f);
+    float mlim = max(su.miter_limit, 1.0f);
+    float mf1 = (!is_start && su.join_style == 1u && cos1 > 1e-3f && (1.0f / cos1) <= mlim) ? (1.0f / cos1) : 1.0f;
+    float mf2 = (!is_end && su.join_style == 1u && cos2 > 1e-3f && (1.0f / cos2) <= mlim) ? (1.0f / cos2) : 1.0f;
+    float ext1 = (is_start && su.cap_style == 1u) ? 0.0f : (r1 * mf1);
+    float ext2 = (is_end && su.cap_style == 1u) ? 0.0f : (r2 * mf2);
+    float aa = max(su.aa_margin, 1.5f / max(u.scale, 1.0f));
+    float pad = max(r1 * mf1, r2 * mf2) + aa;
+
+    uint corner_u = (vid >> 1u) & 1u;
+    float corner_v = ((vid & 1u) != 0u) ? 1.0f : -1.0f;
+    float2 base_pos = (corner_u == 0u) ? (P1.pos - t12 * (ext1 + aa)) : (P2.pos + t12 * (ext2 + aa));
+    float2 world_pos = base_pos + n12 * (corner_v * pad);
+    float2 ndc = to_ndc_pt(world_pos, u.viewport_pt);
+
+    out.pos = float4(ndc, su.z_ndc, 1.0f);
+    out.p1 = P1.pos;
+    out.p2 = P2.pos;
+    out.t12 = t12;
+    out.n12 = n12;
+    out.b1 = b1;
+    out.b2 = b2;
+    out.geom = float4(r1, r2, L, 0.0f);
+    out.miter_cos = float2(cos1, cos2);
+    out.cap_flags = (is_start ? 1u : 0u) | (is_end ? 2u : 0u);
+    out.col1 = half4(stroke_decode_rgba8(P1.color));
+    out.col2 = half4(stroke_decode_rgba8(P2.color));
+    return out;
+}
+
+fragment half4 stroke_quad_fs(
+    StrokeQuadVOut in               [[stage_in]],
+    constant FrameUniforms &u       [[buffer(1)]],
+    constant StrokeQuadUniforms &su [[buffer(2)]],
+    constant float2 &target_px      [[buffer(4)]]
+) {
+    float2 pt = frag_pt(in.pos, u.viewport_pt, target_px, u.scale);
+    bool is_start = (in.cap_flags & 1u) != 0u;
+    bool is_end = (in.cap_flags & 2u) != 0u;
+
+    if (!is_start && dot(pt - in.p1, in.b1) < 0.0f) discard_fragment();
+    if (!is_end && dot(pt - in.p2, in.b2) >= 0.0f) discard_fragment();
+
+    float2 rel = pt - in.p1;
+    float lx = dot(rel, in.t12);
+    float ly = dot(rel, in.n12);
+    float2 p = float2(lx, abs(ly));
+
+    float r1 = in.geom.x;
+    float r2 = in.geom.y;
+    float L = in.geom.z;
+    float b = clamp((r1 - r2) / max(L, 1e-6f), -1.0f, 1.0f);
+    float a = sqrt(max(0.0f, 1.0f - b * b));
+    float proj = p.x * a - p.y * b;
+    float cone_sdf = (p.y * a + p.x * b) - r1;
+    float mlim = max(su.miter_limit, 1.0f);
+
+    float sdf;
+    if (proj < 0.0f) {
+        if (is_start) {
+            if (su.cap_style == 1u) {
+                sdf = max(cone_sdf, -lx);
+            } else if (su.cap_style == 2u) {
+                sdf = max(cone_sdf, -lx - r1);
+            } else {
+                sdf = length(p) - r1;
+            }
+        } else if (su.join_style == 1u) {
+            float c1 = in.miter_cos.x;
+            sdf = (c1 > 1e-3f && (1.0f / c1) <= mlim) ? cone_sdf : (length(p) - r1);
+        } else if (su.join_style == 2u) {
+            float2 m1 = float2(-in.b1.y, in.b1.x);
+            sdf = max(cone_sdf, abs(dot(pt - in.p1, m1)) - r1 * max(in.miter_cos.x, 0.0f));
+        } else {
+            sdf = length(p) - r1;
+        }
+    } else if (proj > a * L) {
+        if (is_end) {
+            if (su.cap_style == 1u) {
+                sdf = max(cone_sdf, lx - L);
+            } else if (su.cap_style == 2u) {
+                sdf = max(cone_sdf, (lx - L) - r2);
+            } else {
+                sdf = length(p - float2(L, 0.0f)) - r2;
+            }
+        } else if (su.join_style == 1u) {
+            float c2 = in.miter_cos.y;
+            sdf = (c2 > 1e-3f && (1.0f / c2) <= mlim) ? cone_sdf : (length(p - float2(L, 0.0f)) - r2);
+        } else if (su.join_style == 2u) {
+            float2 m2 = float2(-in.b2.y, in.b2.x);
+            sdf = max(cone_sdf, abs(dot(pt - in.p2, m2)) - r2 * max(in.miter_cos.y, 0.0f));
+        } else {
+            sdf = length(p - float2(L, 0.0f)) - r2;
+        }
+    } else {
+        sdf = cone_sdf;
+    }
+
+    float fw = max(fwidth(sdf), 1e-5f);
+    float cov = clamp(0.5f - sdf / fw, 0.0f, 1.0f);
+    if (cov <= 0.0005f) discard_fragment();
+
+    float t_seg = clamp(lx / max(L, 1e-6f), 0.0f, 1.0f);
+    float4 col = float4(mix(in.col1, in.col2, half(t_seg)));
+    if (su.style_mode == 1u) {
+        float2 gp = pt + float2(su.grain_seed * 37.3f, su.grain_seed * 53.9f);
+        float press = stroke_fade(-0.5f, 0.4f, stroke_vnoise(gp / 17.0f));
+        float fine = 0.45f + 0.55f * stroke_fade(-0.45f, 0.15f, stroke_vnoise(gp / 1.15f));
+        col.a *= (0.92f + 0.08f * press) * (0.78f + 0.22f * fine);
+    } else if (su.style_mode == 2u) {
+        float2 gp = pt + float2(su.grain_seed * 37.3f, su.grain_seed * 53.9f);
+        float grain = stroke_vnoise(gp / 1.5f) * 0.85f + stroke_vnoise(gp / 4.5f + float2(31.0f, 7.0f)) * 0.45f;
+        float rim = smoothstep(-max(r1, r2) * 0.45f, 0.0f, sdf);
+        float core_g = 0.42f + 0.58f * stroke_fade(-0.62f, -0.3f, grain);
+        float rim_g = 0.12f + 0.88f * stroke_fade(-0.22f, 0.16f, grain);
+        col.a *= mix(core_g, rim_g, rim);
+    }
+
+    float out_a = col.a * cov;
+    if (out_a <= 0.0005f) discard_fragment();
+    return half4(half3(col.rgb * out_a), half(out_a));
 }

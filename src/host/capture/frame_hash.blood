@@ -69,6 +69,36 @@ priv fn wy_u32x4(h: FrameHash, v: simd<u32, 4>) -> FrameHash {
 
 /// Folds `xs.len` and every canonicalised float in `xs` (including trailing 1..3 lanes) into `h`.
 @budget(max_heap_allocs: 0)
+pub fn hash_strokes(h0: FrameHash, q: StrokeQueue) -> FrameHash {
+    let h = wy_step(h0, q.points.len(), q.runs.len())
+    for p in q.points {
+        h = wy_step(h, pack_u32_pair(f32_canon_bits(p.x), f32_canon_bits(p.y)), pack_u32_pair(f32_canon_bits(p.radius.to_f32()), p.color))
+        h = wy_step(h, p.stroke_id.to_u64(), f32_canon_bits(p.arc_len).to_u64())
+    }
+    for r in q.runs {
+        h = wy_step(h, pack_u32_pair(r.first, r.count), pack_u32_pair(r.style, r.boil_step))
+        h = wy_step(h, f32_canon_bits(r.boil_amp).to_u64(), pack_u32_pair(f32_canon_bits(r.x0), f32_canon_bits(r.y0)))
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+pub fn hash_skins(h0: FrameHash, q: SkinQueue) -> FrameHash {
+    let h = wy_step(h0, q.bones.len(), q.instances.len())
+    for b in q.bones {
+        h = wy_step(h, pack_u32_pair(f32_canon_bits(b.m00), f32_canon_bits(b.m01)), pack_u32_pair(f32_canon_bits(b.tx), f32_canon_bits(b.m10)))
+        h = wy_step(h, f32_canon_bits(b.m11).to_u64(), f32_canon_bits(b.ty).to_u64())
+    }
+    for i in q.instances {
+        h = wy_step(h, pack_u32_pair(i.bone_offset, i.base_z.to_u32()), pack_u32_pair(i.boil_step.to_u32(), i.flags.to_u32()))
+    }
+    for r in q.runs {
+        h = wy_step(h, r.mesh, f32_canon_bits(r.boil_amp).to_u64())
+        h = wy_step(h, pack_u32_pair(r.first_bone, r.bone_count), pack_u32_pair(r.first_instance, r.instance_count))
+    }
+    h
+}
+
 priv fn wy_f32s(h0: FrameHash, xs: [f32]) -> FrameHash {
     let h = wy_step(h0, xs.len, WY_S3)
     let i: u64 = 0

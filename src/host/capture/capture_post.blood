@@ -182,6 +182,16 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
     let lens_on = stage.lens.is_active()
     check_puppets(stage.puppets)?
     bind_video_samples(mut sh.window, sh.target_4x, stage.videos.view_of())?
+    if stage.stroke_queue.runs.len() > 0
+        && Host.canvas_strokes(stage.stroke_queue.points.view_of(), stage.stroke_queue.runs.view_of()) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "queued strokes require Metal"))
+    }
+
+    if stage.skin_queue.runs.len() > 0
+        && Host.canvas_skins(stage.skin_queue.bones.view_of(), stage.skin_queue.instances.view_of(),
+            stage.skin_queue.runs.view_of()) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "queued skins require Metal"))
+    }
 
     let n_layers = stage.layers.len()
     let last_vis: u64 = n_layers

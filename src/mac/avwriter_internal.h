@@ -15,9 +15,11 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
 
 #import "canvas_format.h"
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -30,10 +32,9 @@
 // Take frames only from the float canvas, in the layout the codec stores: HEVC becomes 10-bit Main10,
 // ProRes 4444 gets 16 bits, and H.264 gets 8-bit 4:2:0 that the canvas has already dithered.
 #define BS_AV_CODEC_DEEP 256uLL
-// Write a piece (avwriter_piece_mac.m): fragmented MP4, silent, one keyframe and no reordering.
 #define BS_AV_CODEC_PIECE 512uLL
-// Raw GPU capture sessions for Blood's FFmpeg pipe (no AVAssetWriter, Aqua session or XPC).
-enum { BS_AV_CAPTURE_RGB48 = 3, BS_AV_CAPTURE_YUV420P = 4 };
+#define BS_AV_CODEC_NV12 1024uLL
+enum { BS_AV_CAPTURE_RGB48 = 3, BS_AV_CAPTURE_YUV420P = 4, BS_AV_RING_MAX = 3 };
 
 typedef enum {
     BS_AV_CODEC_H264 = 0,
@@ -69,17 +70,36 @@ typedef struct {
 @end
 
 typedef struct {
+    CVPixelBufferRef pb;
+    CVMetalTextureRef cv_tex[2];
+    dispatch_semaphore_t gpu_done;
+    bool gpu_failed;
+    bool captured;
+} BsAvRingSlot;
+
+typedef struct {
     bool in_use;
     uint64_t gen;          // outlives the session: a recycled slot never answers an old handle
     uint32_t width;
     uint32_t height;
     uint32_t fps;
-    bool straight_alpha;  // explicit transparent ProRes 4444 only
-    BsOutput output;      // the layout of every pixel buffer
+    bool straight_alpha;
+    bool deep;
+    BsOutput output;
     int64_t frame_ix;
     bool failed;
     bool timed_out;
     dispatch_queue_t io_queue;
+    dispatch_queue_t encode_queue;
+    dispatch_group_t encode_group;
+    dispatch_semaphore_t in_flight_sem;
+    CVMetalTextureCacheRef tex_cache;
+    uint32_t max_in_flight;
+    uint32_t stage_slot;
+    uint32_t staged_idx;
+    bool has_staged;
+    uint32_t capture_frame_ix;
+    _Atomic bool async_failed;
     int64_t timeout_ns;
     AVAssetWriter *writer;
     BsAvPiece *piece;      // collects the output of a piece; nil when `writer` writes the file itself
@@ -106,8 +126,7 @@ typedef struct {
     CMTime audio_skip_time;
     bool has_audio_skip;
     bool audio_done;
-    // Zero-copy capture (avwriter_capture_mac.m): the buffer the canvas renders the next frame
-    // into, whether it finished, and the last frame appended.
+    BsAvRingSlot ring[BS_AV_RING_MAX];
     CVPixelBufferRef staged_pb;
     bool capture_ok;
     CVPixelBufferRef last_pb;
@@ -190,19 +209,58 @@ AVAssetWriter *bs_av_piece_open(NSString *path, BsAvPiece **out_piece);
 
 // --- avwriter_capture_mac.m
 
-// The CoreVideo pixel format of `output`.
 OSType bs_av_pixel_format(BsOutput output);
-// Drops the staged and the last captured pixel buffer.
 void bs_av_capture_release(BsAvWriter *s);
-// Opens/closes a raw GPU capture session (RGB48 or YUV420P) for the FFmpeg pipe.
+void bs_av_drain_async(BsAvWriter *s);
+uint32_t bs_capture_max_in_flight(void);
+uint32_t bs_capture_pace_us(void);
 uint64_t bs_raw_capture_open(uint64_t codec_id, uint32_t w, uint32_t h);
 bool bs_raw_capture_close(uint64_t handle);
+bool bs_raw_capture_abort(uint64_t handle);
 
-// --- avwriter_yuv_mac.m
+enum { BS_YUV_RING_SLOTS = 4 };
+
+typedef struct {
+    id<MTLBuffer> buf;
+    dispatch_semaphore_t gpu_done;
+    bool gpu_failed;
+    bool captured;
+} BsYuvRingSlot;
+
+typedef struct {
+    uint64_t generation;
+    uint32_t width;
+    uint32_t height;
+    uint32_t frame_ix;
+    uint32_t stage_slot;
+    uint32_t staged_idx;
+    uint32_t last_slot;
+    uint32_t committed_frames;
+    bool has_staged;
+    bool has_last;
+    bool async_pipe;
+    bool captured;
+    BsYuvRingSlot ring[BS_YUV_RING_SLOTS];
+    dispatch_semaphore_t in_flight_sem;
+    dispatch_queue_t pipe_queue;
+    dispatch_group_t pipe_group;
+    pid_t child_pid;
+    int stdin_fd;
+    int stderr_fd;
+    _Atomic bool pipe_failed;
+} BsYuvCapture;
 
 bool bs_yuv420_is_handle(uint64_t handle);
+BsYuvCapture *bs_yuv420_slot_locked(uint64_t handle);
+uint64_t bs_yuv420_open_internal(uint32_t w, uint32_t h, bool async_pipe, pid_t pid, int stdin_fd, int stderr_fd);
 uint64_t bs_yuv420_open(uint32_t w, uint32_t h);
-bool bs_yuv420_close(uint64_t handle);
+bool bs_yuv420_close(uint64_t handle, bool abort_pipe, bool *out_ok);
+bool bs_yuv420_pipe_finish(BsYuvCapture *c, bool abort_pipe, dispatch_group_t grp, pid_t pid, int stdin_fd, int stderr_fd);
 bool bs_yuv420_receipt(uint64_t handle, uint8_t *digest);
+void bs_yuv420_bgra_to_yuv420p_cpu(const uint8_t *bgra, uint8_t *dst, uint32_t w, uint32_t h, uint32_t frame_ix);
+bool bs_yuv420_commit_async(uint64_t handle);
+bool bs_yuv420_repeat_async(uint64_t handle);
+bool bs_yuv420_write_bgra_async(uint64_t handle, const uint8_t *bgra, uint64_t bgra_len);
+bool bs_yuv420_attach_cb(uint64_t handle, id<MTLCommandBuffer> cb);
 
 #endif

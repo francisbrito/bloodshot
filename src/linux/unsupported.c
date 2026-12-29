@@ -6,6 +6,9 @@
 void bloodshot_av_set_audio_duration(uint64_t, uint64_t) {}
 uint64_t bloodshot_av_commit_captured(uint64_t) { return 0; }
 uint64_t bloodshot_av_read_captured(uint64_t, const uint8_t *, uint64_t, uint8_t *, uint64_t) { return 0; }
+uint64_t bloodshot_av_yuv_pipe_open(uint32_t, uint32_t, const uint8_t *, uint64_t) { return 0; }
+void bloodshot_capture_set_pacing(uint32_t, uint32_t) {}
+void bloodshot_capture_pace_yield(void) {}
 uint64_t bloodshot_av_repeat_last(uint64_t) { return 0; }
 uint64_t bloodshot_av_last_error(uint8_t *out, uint64_t cap) {
 #ifdef _WIN32
@@ -108,3 +111,13 @@ uint64_t bloodshot_liquid_surface(const float *, uint64_t, const uint32_t *, uin
 uint64_t bloodshot_liquid_surface_read(uint64_t, float *, uint64_t, uint32_t *, uint64_t) {
     return 0;
 }
+
+uint64_t bloodshot_skin_mesh_upload(const void *, uint64_t, const uint32_t *, uint64_t,
+                                    const uint32_t *, uint64_t, uint32_t) { return 0; }
+uint64_t bloodshot_skin_ring_write(uint64_t, const void *, uint64_t, const void *, uint64_t) { return 0; }
+uint64_t bloodshot_skin_encode(uint64_t, uint64_t, uint32_t, float, uint32_t, uint32_t,
+                               uint8_t *, uint64_t) { return 0; }
+void bloodshot_skin_mesh_release(uint64_t) {}
+uint64_t bloodshot_canvas_mesh_attachment(uint64_t *, uint64_t) { return 0; }
+uint64_t bloodshot_canvas_strokes(const void *, uint64_t, const void *, uint64_t) { return 0; }
+uint64_t bloodshot_canvas_skins(const void *, uint64_t, const void *, uint64_t, const void *, uint64_t) { return 0; }

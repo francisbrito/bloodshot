@@ -195,6 +195,8 @@ priv fn hash_frame_content<Rig: Painter>(
     if eval.stage.needs_gpu_post() {
         cur_hash = hash_post_state(cur_hash, eval.stage.shaders, eval.stage.layers, eval.stage.lens, eval.stage.cinema, mut shader_params)
         cur_hash = hash_puppets(cur_hash, eval.stage.puppets)?
+        cur_hash = hash_strokes(cur_hash, eval.stage.stroke_queue)
+        cur_hash = hash_skins(cur_hash, eval.stage.skin_queue)
         if eval.stage.particle_queue.active() {
             eval.stage.particle_queue.prepare()?
             cur_hash = hash_particles(cur_hash, eval.stage.particle_queue)
@@ -351,6 +353,7 @@ pub fn RenderSession.open<Rig: Painter>(
 ) -> RenderSession needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost
 } fails { Error } {
+    options.validate_hold_frames()?
     let total_frames = total_frames_for(scene.duration_ns, spec.fps)
     let verify_ms: u64 = 0
     if options.verify_before_render {
@@ -386,6 +389,7 @@ pub fn RenderSession.open<Rig: Painter>(
     let straight = (std.os.target_os() == 0u8 || std.os.target_os() == 2u8) && options.transparent
         && (options.format is Format.MovProRes4444 | Format.WebmVp9)
     let open_opts = RenderOptions { video_dur_ns: clip_dur_ns, straight_input: straight, ..options }
+    Host.capture_set_pacing(options.max_in_flight.to_u32(), options.pace_us)
     let enc = try { Encoder.open(out_path, spec, audio_sl, open_opts)? } catch {
         e => { sh.close(); fail e }
     }
@@ -430,17 +434,26 @@ priv fn RenderSession.render_range_with_children<Rig: Painter>(
     }
     let spec = sess.spec
     let av_h = sess.enc.native_av_handle()
+    let hold = sess.opts.hold_frames.to_u64()
+    let drawn = false
     for f in start_frame..end_frame {
-        prepare_comps(mut children, f)?
-        let n_sub = match blur.mode {
-            ShutterMode.Fixed { samples } => samples
-            ShutterMode.Auto => choose_adaptive_samples_host(scene, spec, f, sess.total_frames, sess.window.window, mut sess.probe)
-        }
-        let req = FrameRenderSpec { output: spec, frame: f, n_sub, blur, av_handle: av_h }
-        sess.window.late_flush = false
-        let hit = render_frame_gpu(scene, req, mut sess.window, mut sess.eval, mut sess.lx, mut sess.prev_hash)?
-        if sess.window.late_flush {
-            std.sys.Stdio.eprintln("render: frame $f outlived the UI offscreen GPU wait and was drained to completion")
+        let held = drawn && f % hold != 0
+        let n_sub: SubSamples = SubSamples(1u8)
+        let hit = true
+        if !held {
+            let g = f - f % hold
+            prepare_comps(mut children, g)?
+            n_sub = match blur.mode {
+                ShutterMode.Fixed { samples } => samples
+                ShutterMode.Auto => choose_adaptive_samples_host(scene, spec, g, sess.total_frames, sess.window.window, mut sess.probe)
+            }
+            let req = FrameRenderSpec { output: spec, frame: g, n_sub, blur, av_handle: av_h }
+            sess.window.late_flush = false
+            hit = render_frame_gpu(scene, req, mut sess.window, mut sess.eval, mut sess.lx, mut sess.prev_hash)?
+            if sess.window.late_flush {
+                std.sys.Stdio.eprintln("render: frame $g outlived the UI offscreen GPU wait and was drained to completion")
+            }
+            drawn = true
         }
         if std.os.target_os() != 1u8 && sess.warned_skip_bits != SKIP_ALL_METAL_ONLY {
             let newly = scene3d_metal_only_bits(sess.eval.stage.scene3d) & (SKIP_ALL_METAL_ONLY ^ sess.warned_skip_bits)
@@ -480,6 +493,7 @@ priv fn RenderSession.render_range_with_children<Rig: Painter>(
         } else {
             sess.enc.write_frame(std.buf.slice<u8>(sess.bgra_buf, 0, sess.total_bytes))?
         }
+        if sess.opts.pace_us > 0u32 { Host.capture_pace_yield() }
         sess.rendered += 1
         if sess.opts.log_progress {
             let done = sess.rendered

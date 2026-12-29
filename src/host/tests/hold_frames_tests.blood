@@ -1,0 +1,106 @@
+/// Tests for `--hold-frames` parsing and the capture loop's held-frame repeat.
+namespace bloodshot
+
+@derive(Copy)
+priv struct HoldWitness {
+    priv drawn_every: u64
+}
+
+impl Painter for HoldWitness {
+    fn draw(r: HoldWitness, s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        assert s.frame % r.drawn_every == 0
+        let palette: [u32; 8] = [
+            0xd92626u32, 0x26b84au32, 0x2659d9u32, 0xd9a626u32, 0x9b26d9u32, 0x26c6d9u32, 0xd92690u32, 0x808080u32
+        ]
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(palette[s.frame % 8], 1.0)) })
+        let root = v.open_stack("hold-witness", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+    }
+}
+
+priv fn build_hold_scene(drawn_every: u64) -> Scene<HoldWitness> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(64u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    Scene<HoldWitness> {
+        title: "HoldWitness", spec, duration_ns: NS_PER_S
+        rig: HoldWitness { drawn_every }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+}
+
+priv fn held_hashes(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.starts_with("frame-sha256 ") { out.push(line.trim().clone()) }
+    }
+    out
+}
+
+test "bloodshot.runner: --hold-frames parses, defaults to 1 and rejects values outside 1..=8" {
+    assert cli_parse_opts([])?.hold_frames == 1
+    assert cli_parse_opts(["--hold-frames", "2"])?.hold_frames == 2
+    for n in 1u8..9u8 { RenderOptions { hold_frames: n }.validate_hold_frames()? }
+    for n in [0u8, 9u8, 255u8] {
+        let bad = try { RenderOptions { hold_frames: n }.validate_hold_frames()?; false } catch {
+            Error { kind: .Cli, .. } => true
+            e => fail e
+        }
+        assert bad
+    }
+}
+
+test "bloodshot.capture: --hold-frames draws only anchor frames and repeats them, also from an unaligned start" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, ui.WindowHost, Host,
+        TextHost } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("hold-frames")
+        let root = "target/hold-frames-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let sc = build_hold_scene(2)
+        let opts = RenderOptions {
+            format: Format.Mp4H264
+            backend: Backend.Ffmpeg
+            verify_before_render: false
+            check_lufs: false
+            frame_hashes: true
+            hold_frames: 2u8
+        }
+        let blur = BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let full = render_video_with(sc, sc.spec, "$root/full.mp4", 0, 5, opts, blur, false)?
+        let all = held_hashes(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert full.frames == 5 && full.dedup_frames == 2 && all.len() == 5
+        assert all[1] == "frame-sha256 1 repeat" && all[3] == "frame-sha256 3 repeat"
+        assert !all[0].ends_with("repeat") && !all[2].ends_with("repeat") && !all[4].ends_with("repeat")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let tail = render_video_with(sc, sc.spec, "$root/tail.mp4", 1, 4, opts, blur, false)?
+        let window = held_hashes(std.sys.Stdio.Capture.stderr_text() ?? "")
+        assert tail.frames == 3 && tail.dedup_frames == 1 && window.len() == 3
+        assert window[0].replace("frame-sha256 1 ", "") == all[0].replace("frame-sha256 0 ", "")
+        assert window[1] == all[2] && window[2] == "frame-sha256 3 repeat"
+
+        let av = RenderOptions { verify_before_render: false, check_lufs: false, hold_frames: 3u8 }
+        let thirds = build_hold_scene(3)
+        let hw = render_video_with(thirds, thirds.spec, "$root/hw.mp4", 0, 7, av, blur, false)?
+        assert hw.frames == 7 && hw.dedup_frames == 4 && std.sys.Fs.exists("$root/hw.mp4")?
+
+        let resumed = try {
+            let _ = render_video_resumable(sc, sc.spec, "$root/resume.mp4", 0, 2, opts, blur, false)?
+            false
+        } catch {
+            Error { kind: .Cli, detail } => detail.contains("--hold-frames")
+            e => fail e
+        }
+        assert resumed
+    }
+}

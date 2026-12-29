@@ -195,6 +195,11 @@ void bs_av_slot_free(BsAvWriter *s) {
     const size_t idx = (size_t)(s - g_av_slots);
     quarantine_av_slot(idx);
     bs_av_capture_release(s);
+    if (s->tex_cache) {
+        CVMetalTextureCacheFlush(s->tex_cache, 0);
+        CFRelease(s->tex_cache);
+        s->tex_cache = NULL;
+    }
     if (s->wav_fmt) {
         CFRelease(s->wav_fmt);
         s->wav_fmt = NULL;

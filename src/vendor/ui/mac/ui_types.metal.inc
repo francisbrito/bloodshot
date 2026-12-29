@@ -154,4 +154,35 @@ static_assert(alignof(ClipRect) == 16, "ClipRect: align");
 static_assert(__builtin_offsetof(ClipRect, rect) == 0, "ClipRect.rect: offset");
 static_assert(__builtin_offsetof(ClipRect, radii) == 16, "ClipRect.radii: offset");
 
+struct StrokePoint {
+    float2 pos;
+    half radius;
+    ushort pad;
+    uchar4 color;
+    uint stroke_id;
+    float arc_len;
+};
+static_assert(sizeof(StrokePoint) == 24, "StrokePoint: size");
+static_assert(alignof(StrokePoint) == 8, "StrokePoint: align");
+static_assert(__builtin_offsetof(StrokePoint, pos) == 0, "StrokePoint.pos: offset");
+static_assert(__builtin_offsetof(StrokePoint, radius) == 8, "StrokePoint.radius: offset");
+static_assert(__builtin_offsetof(StrokePoint, color) == 12, "StrokePoint.color: offset");
+static_assert(__builtin_offsetof(StrokePoint, stroke_id) == 16, "StrokePoint.stroke_id: offset");
+static_assert(__builtin_offsetof(StrokePoint, arc_len) == 20, "StrokePoint.arc_len: offset");
+
+struct StrokeQuadUniforms {
+    uint point_count;
+    uint cap_style;
+    uint join_style;
+    uint style_mode;
+    float miter_limit;
+    float aa_margin;
+    float z_ndc;
+    float grain_seed;
+    float boil_amp;
+    uint boil_step;
+};
+static_assert(sizeof(StrokeQuadUniforms) == 40, "StrokeQuadUniforms: size");
+static_assert(alignof(StrokeQuadUniforms) == 4, "StrokeQuadUniforms: align");
+
 #endif

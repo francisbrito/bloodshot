@@ -70,13 +70,25 @@ static bool cv_wait_cb(id<MTLCommandBuffer> cb) {
     return false;
 }
 
-// UI draws run on another queue. Drain both buffers even if the first failed.
 bool bs_cv_submit_locked(void) {
     id<MTLCommandBuffer> cb = bs_cv_take_batch_locked();
     [cb commit];
     const bool ok = cv_wait_cb(g_replay.inflight);
     g_replay.inflight = nil;
     return cv_wait_cb(cb) && ok;
+}
+
+bool bs_cv_submit_async_locked(uint64_t av_handle) {
+    id<MTLCommandBuffer> cb = bs_cv_take_batch_locked();
+    if (cb) {
+        bs_av_attach_cb(av_handle, cb);
+        [cb commit];
+        g_replay.inflight = nil;
+        return true;
+    }
+    const bool ok = cv_wait_cb(g_replay.inflight);
+    g_replay.inflight = nil;
+    return ok;
 }
 
 // An abandoned exposure may have submitted work before a later arm failed.
@@ -92,10 +104,12 @@ void bs_cv_discard_locked(void) {
 }
 
 static bool cv_batchable(const QuadInst *quads, uint64_t nq, const TriInst *tris, uint64_t nt, uint64_t other) {
-    if (!g_cv.blur_on || g_cv.trace.count || g_cv.linear || g_cv.scale != 1.0f || g_cv.tails || g_cv.sh_count || other ||
+    if (g_cv.trace.count || g_cv.linear || other ||
         (g_cv.mode != BS_CV_BASE && g_cv.mode != BS_CV_LAYER && g_cv.mode != BS_CV_ADJUST) ||
-        (uint64_t)g_cv.width * g_cv.height > 3840u * 2160u ||
         (g_cv.mode == BS_CV_LAYER && (g_cv.mesh.count || g_cv.puppet.count))) return false;
+    const bool stencilled = tris && (bs_tris_stencilled(tris, nt) || bs_tris_queued(tris, nt));
+    if (!stencilled && (!g_cv.blur_on || g_cv.scale != 1.0f || g_cv.tails || g_cv.sh_count ||
+                        (uint64_t)g_cv.width * g_cv.height > 3840u * 2160u)) return false;
 
     // GPU emitters bind copied parameters. CPU particles, like meshes and puppets,
     // reuse shared uploads which the next arm is free to overwrite.
@@ -105,7 +119,7 @@ static bool cv_batchable(const QuadInst *quads, uint64_t nq, const TriInst *tris
     // Quads must fit inline. Bound the combined geometry to 1024 triangles' worth.
     if ((nq && !quads) || (nt && !tris)) return false;
     const size_t budget = 1024 * sizeof(*tris);
-    if (nq > BS_SH_INLINE_BYTES / sizeof(*quads) || nt > (budget - nq * sizeof(*quads)) / sizeof(*tris)) return false;
+    if (!stencilled && (nq > BS_SH_INLINE_BYTES / sizeof(*quads) || nt > (budget - nq * sizeof(*quads)) / sizeof(*tris))) return false;
     for (uint64_t i = 0; i < nq; ++i) {
         // Bit 5 (UI_FLAG_CLIP_INDEX = 32) indexes the UI clip table, which bs_batch_raster omits.
         if (quads[i].flags & (BS_UI_OVERLAY | 32u)) return false;
@@ -139,7 +153,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_background(const QuadInst *base, uint
     @autoreleasepool {
         const bool first = (g_cv.blur_flags & BS_BLUR_FIRST) != 0;
         if (g_cv.blur_on && g_cv.mode == BS_CV_BASE && g_cv.scale == 1 && !g_cv.av.straight_alpha
-            && !g_cv.tails && !g_cv.sh_count && !g_cv.is_final
+            && !g_cv.tails && !g_cv.sh_count && !g_cv.is_final && !(tris && bs_tris_queued(tris, nt))
             && bs_background_match(&g_replay.background, g_replay.batch, g_replay.inflight, first,
                                    &g_cv, base, nb, layer, nq, tris, nt, params, np,
                                    images, ni, picture, nk, effects, ne)) {
@@ -263,7 +277,7 @@ static bool cv_still_restore(id<MTLCommandBuffer> cb, const BsStillRaster *s) {
     if (!cv_batch_target_locked()) return false;
     // Successive same-size masks overwrite the only non-clear rectangle.
     if (memcmp(&g_replay.stills.coverage, &roi, sizeof(roi)) &&
-        !bs_batch_raster(cb, g_cv.batch_target, NULL, 0, NULL, 0, bs_cv_err, sizeof(bs_cv_err))) return false;
+        !bs_batch_raster(cb, g_cv.batch_target, NULL, 0, NULL, 0, 1.0f, bs_cv_err, sizeof(bs_cv_err))) return false;
     id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb, "shutter matte", bs_cv_err, sizeof(bs_cv_err));
     if (!blit) return false;
     [blit copyFromTexture:s->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:roi.size
@@ -323,10 +337,17 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint
         id<MTLTexture> child = !bad_slices && nm == 1 && !nt && !other && nk == 3 && !picture[0] && !picture[1]
             ? cv_child_picture(quads, nq, images, picture[2]) : nil;
         const bool native = child || (!bad_slices && cv_batchable(quads, nq, tris, nt, other));
+        const bool stroked = !bad_slices && bs_tris_queued(tris, nt);
+        const bool unclippable = !native && !bad_slices && (stroked || bs_tris_stencilled(tris, nt));
         const bool still = native && nm == 1 && !nt && !g_cv.particles.count && g_cv.mode == BS_CV_LAYER &&
             bs_still_only(images, quads, nq, picture, nk);
         const BsStillRaster *hit = still ? bs_still_lookup(&g_replay.stills, images, picture) : NULL;
-        if (!native || (nm && !hit && !child)) {
+        if (unclippable || (native && nm && (stroked || bs_tris_stencilled(tris, nt)))) {
+            bs_cv_fail(stroked ? "queued strokes and skins need a canvas flush of unclipped quads and triangles only"
+                               : "stencil triangles need a canvas flush of unclipped quads and triangles only");
+            bs_cv_discard_locked();
+            g_cv.step_ok = false;
+        } else if (!native || (nm && !hit && !child)) {
             if (bad_slices) bs_err_set(bs_cv_err, sizeof(bs_cv_err), "invalid GPU canvas batch slice");
             // The UI uses its own queue. Finish our writes before its hook reads them.
             handled = !bs_cv_submit_locked();
@@ -345,7 +366,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint
             } else {
                 id<MTLTexture> cached = nil;
                 uint32_t end = 0;
-                if (!adjust && g_cv.mode == BS_CV_LAYER && g_cv.fx.count && !g_cv.particles.count) {
+                if (!adjust && g_cv.mode == BS_CV_LAYER && g_cv.fx.count && !g_cv.particles.count && !stroked) {
                     end = bs_fx_picture_prefix(&g_cv.fx);
                     if (end) {
                         const uint64_t hdr[] = {2uLL, g_cv.width, g_cv.height, end, nq, nt};
@@ -361,7 +382,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint
                 } else {
                     if (!adjust) g_replay.stills.coverage = (MTLRegion){0};
                     g_cv.step_ok = cb && (adjust || (cv_batch_target_locked() &&
-                        bs_batch_raster(cb, g_cv.batch_target, quads, nq, tris, nt, bs_cv_err, sizeof(bs_cv_err)))) &&
+                        bs_batch_raster(cb, g_cv.batch_target, quads, nq, tris, nt, g_cv.scale, bs_cv_err, sizeof(bs_cv_err)))) &&
                         bs_cv_encode_flush(cb, g_cv.mode, g_cv.batch_target);
                     if (g_cv.fx.picture.active >= 0) cv_filtered_commit_locked();
                 }

@@ -13,7 +13,55 @@
 /// - `*_last_error`: the message each module left for a failed call, read by `c_last_error_str`.
 namespace bloodshot
 
+/// Rest-pose vertex of an instanced skinned mesh, in output pixels, with a premultiplied color.
+/// `bone_idx` and `bone_weight` pack four bytes each, the first bone in the low byte; weights sum to 255.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct SkinRestVertex {
+    pub x: f32
+    pub y: f32
+    pub r: f16
+    pub g: f16
+    pub b: f16
+    pub a: f16
+    pub bone_idx: u32
+    pub bone_weight: u32
+    pub part_z: u16
+    pub flags: u16
+}
+
+/// Row-major 2x3 bone transform from rest space to output pixels.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct SkinBone {
+    pub m00: f32
+    pub m01: f32
+    pub tx: f32
+    pub m10: f32
+    pub m11: f32
+    pub ty: f32
+}
+
+/// One drawn character: its first bone in the palette and its boil step.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct SkinInstance {
+    pub bone_offset: u32
+    pub base_z: u16
+    pub boil_step: u8
+    pub flags: u8
+}
+
 pub extern service Host {
+    /// Returns a mesh handle, or 0 with the reason in `canvas_last_error`.
+    fn skin_mesh_upload(verts: [SkinRestVertex], opaque: [u32], blend: [u32], max_part_z: u32) -> u64 = "bloodshot_skin_mesh_upload"
+    /// Returns the ring slot (1..3), or 0 on failure.
+    fn skin_ring_write(mesh: u64, bones: [SkinBone], instances: [SkinInstance]) -> u64 = "bloodshot_skin_ring_write"
+    /// Draws the slot's first `count` instances into a premultiplied BGRA8 `width` x `height` frame.
+    fn skin_encode(mesh: u64, slot: u64, count: u32, boil_amp: f32, width: u32, height: u32, mut bgra: [u8]) -> u64
+        = "bloodshot_skin_encode"
+    fn skin_mesh_release(mesh: u64) = "bloodshot_skin_mesh_release"
+    /// `[pixel_format, storage_mode, allocated_bytes]` of the canvas depth-stencil attachment.
+    fn canvas_mesh_attachment(mut out: [u64]) -> u64 = "bloodshot_canvas_mesh_attachment"
+    fn canvas_strokes(points: [StrokePoint], runs: [StrokeRun]) -> u64 = "bloodshot_canvas_strokes"
+    fn canvas_skins(bones: [SkinBone], instances: [SkinInstance], runs: [SkinRun]) -> u64 = "bloodshot_canvas_skins"
     fn liquid_surface(params: [f32], limits: [u32], cases: [u64], particles: [f32],
                       mut keep: [u32], mut stats: [u64], mut error: [u8]) -> u64 = "bloodshot_liquid_surface"
     fn liquid_surface_read(handle: u64, mut vertices: [f32], mut indices: [u32]) -> u64 = "bloodshot_liquid_surface_read"
@@ -55,6 +103,9 @@ pub extern service Host {
     fn av_write_frame(handle: u64, bgra: [u8]) -> u64 = "bloodshot_av_write_frame"
     fn av_commit_captured(handle: u64) -> u64 = "bloodshot_av_commit_captured"
     fn av_read_captured(handle: u64, bgra: [u8], mut out: [u8]) -> u64 = "bloodshot_av_read_captured"
+    fn av_yuv_pipe_open(width: u32, height: u32, args: [u8]) -> u64 = "bloodshot_av_yuv_pipe_open"
+    fn capture_set_pacing(max_in_flight: u32, pace_us: u32) = "bloodshot_capture_set_pacing"
+    fn capture_pace_yield() = "bloodshot_capture_pace_yield"
     fn encoder_sha256(handle: u64, bgra: [u8], mut hex: [u8]) -> u64 = "bloodshot_encoder_sha256"
     fn av_repeat_last(handle: u64) -> u64 = "bloodshot_av_repeat_last"
     fn av_finish(handle: u64) -> u64 = "bloodshot_av_finish"

@@ -9,11 +9,17 @@ pub fn project_mesh_count(stage: Stage, fb: ui.engine.FrameBuffers, pass: bloods
     }
     let n = fb.tris.len()
     if n <= bloodshot.gpu.GPU_MAX_TRIS { return 0 }
+    if run_marked(fb.tris.view_of()) {
+        if stage.layered_tri_limit.is_none() || n > stage.tri_limit() || n > STAGE_MAX_STROKED_TRIS {
+            fail err(ErrorKind.Cli, "stroked pass needs $n triangles, outside the project triangle budget")
+        }
+        return 0
+    }
     let index = match pass {
         .Layer { index } => index
         _ => fail err(ErrorKind.Cli, "base pass needs $n triangles, limit ${bloodshot.gpu.GPU_MAX_TRIS} per upload")
     }
-    if stage.layered_tri_limit.is_none() || n > stage.tri_limit() || n > TEXT_MESH_MAX_TRIS {
+    if stage.layered_tri_limit.is_none() || n > stage.tri_limit() || n > STAGE_MAX_STROKED_TRIS {
         fail err(ErrorKind.Cli, "layer ${index + 1} needs $n triangles, outside the project triangle budget")
     }
     let l = stage.layers[index]

@@ -1,0 +1,81 @@
+namespace bloodshot
+
+pub const STAGE_MAX_SKIN_BONES: u64 = 65536
+pub const STAGE_MAX_SKIN_INSTANCES: u64 = 16384
+pub const STAGE_MAX_SKIN_RUNS: u64 = 4096
+pub const TRI_SKIN_RUN: u32 = 1073741824u32
+pub const TRI_QUEUED_RUN: u32 = 3221225472u32
+
+priv const SKIN_MARKER_ALPHA: f32 = 0.00001
+
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct SkinRun {
+    pub mesh: u64
+    pub first_bone: u32
+    pub bone_count: u32
+    pub first_instance: u32
+    pub instance_count: u32
+    pub boil_amp: f32
+    pub pad: u32
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+pub struct SkinQueue {
+    pub bones: Vec<SkinBone>
+    pub instances: Vec<SkinInstance>
+    pub runs: Vec<SkinRun>
+}
+
+pub fn SkinQueue.new() -> SkinQueue {
+    SkinQueue {
+        bones: Vec.with_capacity(STAGE_MAX_SKIN_BONES)
+        instances: Vec.with_capacity(STAGE_MAX_SKIN_INSTANCES)
+        runs: Vec.with_capacity(STAGE_MAX_SKIN_RUNS)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn SkinQueue.clear(mut q: SkinQueue) {
+    q.bones.clear()
+    q.instances.clear()
+    q.runs.clear()
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.skin_draw(mut st: Stage, mesh: u64, bones: [SkinBone], instances: [SkinInstance], boil_amp: f32) {
+    if instances.len == 0 { return }
+    if mesh == 0u64 || bones.len == 0
+        || st.skin_queue.bones.len() + bones.len > STAGE_MAX_SKIN_BONES
+        || st.skin_queue.instances.len() + instances.len > STAGE_MAX_SKIN_INSTANCES
+        || st.skin_queue.runs.len() >= STAGE_MAX_SKIN_RUNS
+        || st.tris.len() >= st.tri_limit() {
+        st.dropped += 1
+        return
+    }
+    let x0 = st.canvas.w * -0.5
+    let y0 = st.canvas.h * -0.5
+    let x1 = st.canvas.w * 1.5
+    let y1 = st.canvas.h * 1.5
+    let index = st.skin_queue.runs.len()
+    st.skin_queue.runs.push(SkinRun {
+        mesh
+        first_bone: st.skin_queue.bones.len().to_u32()
+        bone_count: bones.len.to_u32()
+        first_instance: st.skin_queue.instances.len().to_u32()
+        instance_count: instances.len.to_u32()
+        boil_amp: if std.f32.is_finite(boil_amp) && boil_amp > 0.0 { boil_amp } else { 0.0 }
+        pad: 0u32
+        x0, y0, x1, y1
+    })
+    for i in 0..bones.len { st.skin_queue.bones.push(bones[i]) }
+    for i in 0..instances.len { st.skin_queue.instances.push(instances[i]) }
+    let ink = ui.Color.from_rgb(0x000000u32, 1.0)
+    let base = ui.engine.tri_solid(x0, y0, x1, y0, x0, y1, ink, SKIN_MARKER_ALPHA, ui.engine.NO_CLIP, TRI_SKIN_RUN)
+    st.tris.push(ui.engine.TriInst {
+        meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, TRI_SKIN_RUN, index.to_u32(), 0u32])
+        ..base
+    })
+}

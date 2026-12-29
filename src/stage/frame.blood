@@ -5,6 +5,12 @@
 namespace bloodshot
 
 
+/// `TriInst.meta[1]` bit: this triangle writes the canvas clip mask. Each contiguous run of
+/// these replaces the previous mask.
+pub const TRI_STENCIL_WRITE: u32 = 65536u32
+/// `TriInst.meta[1]` bit: this triangle draws only inside the current clip mask.
+pub const TRI_STENCIL_TEST: u32 = 131072u32
+
 /// Maximum queued `Stage.under` atmosphere quads per frame; overflow increments `Stage.dropped`.
 pub const STAGE_MAX_UNDER: u64 = 96
 /// Maximum queued `Stage.lights` quads per frame (room for a 43×9 dot lattice plus scene lights).
@@ -94,6 +100,8 @@ pub struct Stage {
     pub bleed_open: bool
     pub particle_queue: ParticleQueue
     pub puppets: PuppetQueue
+    pub stroke_queue: StrokeQueue
+    pub skin_queue: SkinQueue
 }
 
 pub fn Stage.new(move tl: CompiledTimeline) -> Stage {
@@ -145,6 +153,8 @@ pub fn Stage.for_spec(move tl: CompiledTimeline, spec: CanvasSpec) -> Stage {
         bleed_open: false
         particle_queue: ParticleQueue.new()
         puppets: PuppetQueue { solved: std.buf.new<RigPoint>() }
+        stroke_queue: StrokeQueue.new()
+        skin_queue: SkinQueue.new()
     }
 }
 
@@ -192,6 +202,8 @@ pub fn Stage.begin(mut st: Stage) {
     st.bleed_open = false
     st.particle_queue.clear()
     st.puppets.clear()
+    st.stroke_queue.clear()
+    st.skin_queue.clear()
 }
 
 /// A subject's projected film gate, only collected by the CPU scout.
@@ -312,7 +324,7 @@ pub fn Stage.ink_water(mut st: Stage, rect: ui.Rect, water: bloodshot.gpu.InkWat
 /// layer, MacroLens or a film grade).
 @budget(max_heap_allocs: 0)
 pub fn Stage.needs_gpu_post(st: Stage) -> bool {
-    if st.particle_queue.active() { return true }
+    if st.particle_queue.active() || st.stroke_queue.runs.len() > 0 || st.skin_queue.runs.len() > 0 { return true }
     if st.puppets.failure is .Some(_) { return true }
     st.exr_plate.handle != 0 || !(st.scene3d.patch.state is .Idle) || st.scene3d.params.len() > 0 || st.cards.params.len() > 4 ||
         st.lens.is_active() || st.shaders.len() > 0 || st.layers.len() > 0 || st.cinema.enabled()

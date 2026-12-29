@@ -284,11 +284,22 @@ priv fn audit_scene_frame<Rig: Painter, T: ui.engine.TextSystem>(
             mut st.run_advs, mut st.audit_warns, mut st.word_hits, mut st.tally, mut st.defects, st.tables,
         )
     }
-    if st.stage.layered_tri_limit is .Some(limit) && !st.stage.layers.is_empty() {
+    if st.stage.layered_tri_limit is .Some(limit)
+        && (!st.stage.layers.is_empty() || run_marked(st.stage.tris.view_of())) {
         check_layered_gpu_budget(slot.f, slot.fb, st.stage, limit, mut st.tally, mut st.defects)
     } else {
         check_gpu_budget(slot.f, slot.fb, st.stage.shaders, st.stage.layers, mut st.tally, mut st.defects)
     }
+}
+
+priv fn base_stroked(stage: Stage) -> bool {
+    for i in 0..stage.tris.len() {
+        if (std.simd.u32x4.to_array(stage.tris[i].meta)[1] & TRI_QUEUED_RUN) != 0u32
+            && bloodshot.gpu.LayerPass.Base.draws_item(stage.layers, i, 1) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn layer_is_tri_only(stage: Stage, index: u64) -> bool {
@@ -310,7 +321,7 @@ priv fn layer_is_tri_only(stage: Stage, index: u64) -> bool {
 
 /// Matches `project_mesh_count` when `Stage.layered_tri_limit` is active: the base pass and
 /// mixed layers stay capped at `GPU_MAX_TRIS`, while triangle-only layers may upload up to
-/// `min(limit, TEXT_MESH_MAX_TRIS)`.
+/// `min(limit, STAGE_MAX_STROKED_TRIS)`.
 priv fn check_layered_gpu_budget(
     f: u64,
     fb: ui.engine.FrameBuffers,
@@ -323,21 +334,25 @@ priv fn check_layered_gpu_budget(
     tally.gpu_peak = bloodshot.gpu.Budget.peak(tally.gpu_peak, b)
     let tri_only_cap = std.num.max<u64>(
         bloodshot.gpu.GPU_MAX_TRIS,
-        std.num.min<u64>(limit, TEXT_MESH_MAX_TRIS),
+        std.num.min<u64>(limit, STAGE_MAX_STROKED_TRIS),
     )
+    let stroked_cap = std.num.max<u64>(bloodshot.gpu.GPU_MAX_TRIS, std.num.min<u64>(limit, STAGE_MAX_STROKED_TRIS))
     let in_layers: u64 = 0
     let over_tris: Option<(u64, u64)> = .None
     for li in 0..stage.layers.len() {
         let l = stage.layers[li]
         let n = if l.tri_hi > l.tri_lo { l.tri_hi - l.tri_lo } else { 0 }
         in_layers += n
-        let cap = if layer_is_tri_only(stage, li) { tri_only_cap } else { bloodshot.gpu.GPU_MAX_TRIS }
+        let cap = if l.tri_hi <= stage.tris.len() && n > 0 && run_marked(stage.tris.view_of()[l.tri_lo..l.tri_hi]) {
+            stroked_cap
+        } else if layer_is_tri_only(stage, li) { tri_only_cap } else { bloodshot.gpu.GPU_MAX_TRIS }
         if n > cap && over_tris is .None { over_tris = .Some((n, cap)) }
     }
     let total = fb.tris.len()
     let base = if total > in_layers { total - in_layers } else { 0 }
-    if base > bloodshot.gpu.GPU_MAX_TRIS && over_tris is .None {
-        over_tris = .Some((base, bloodshot.gpu.GPU_MAX_TRIS))
+    let base_cap = if base_stroked(stage) { stroked_cap } else { bloodshot.gpu.GPU_MAX_TRIS }
+    if base > base_cap && over_tris is .None {
+        over_tris = .Some((base, base_cap))
     }
     let rest = bloodshot.gpu.Budget { tris: 0, ..b }
     if over_tris is .None && !rest.exceeded() { return }

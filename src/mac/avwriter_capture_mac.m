@@ -15,9 +15,33 @@
 #import "media_shared.h"
 #import <IOSurface/IOSurface.h>
 #import <CommonCrypto/CommonDigest.h>
+#include <unistd.h>
 
-// Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
+
+static _Atomic uint32_t g_capture_max_in_flight = 0u;
+static _Atomic uint32_t g_capture_pace_us = 0u;
+
+BLOODSHOT_EXPORT void bloodshot_capture_set_pacing(uint32_t max_in_flight, uint32_t pace_us) {
+    if (max_in_flight > BS_AV_RING_MAX) max_in_flight = BS_AV_RING_MAX;
+    atomic_store(&g_capture_max_in_flight, max_in_flight);
+    atomic_store(&g_capture_pace_us, pace_us);
+}
+
+BLOODSHOT_EXPORT void bloodshot_capture_pace_yield(void) {
+    const uint32_t us = atomic_load(&g_capture_pace_us);
+    if (us > 0u) usleep(us);
+}
+
+uint32_t bs_capture_max_in_flight(void) {
+    const uint32_t v = atomic_load(&g_capture_max_in_flight);
+    if (v >= 1u && v <= BS_AV_RING_MAX) return v;
+    return bloodshot_av_gui_available() != 0uLL ? 2u : 3u;
+}
+
+uint32_t bs_capture_pace_us(void) {
+    return atomic_load(&g_capture_pace_us);
+}
 
 // FFmpeg RGB48LE capture. The canvas asks for a target before the first
 // draw tells us if it will receive a plain BGRA blit, a display grade, or
@@ -108,7 +132,15 @@ uint64_t bs_raw_capture_open(uint64_t codec_id, uint32_t w, uint32_t h) {
 }
 
 bool bs_raw_capture_close(uint64_t handle) {
-    return bs_yuv420_close(handle) || bs_rgb16_close(handle);
+    bool ok = false;
+    if (bs_yuv420_close(handle, false, &ok)) return true;
+    return bs_rgb16_close(handle);
+}
+
+bool bs_raw_capture_abort(uint64_t handle) {
+    bool ok = false;
+    if (bs_yuv420_close(handle, true, &ok)) return true;
+    return bs_rgb16_close(handle);
 }
 
 // For a genuinely byte-sourced frame only: decode sRGB and change the
@@ -230,7 +262,6 @@ static BsAvLayout av_layout(BsOutput output) {
 
 OSType bs_av_pixel_format(BsOutput output) { return av_layout(output).pixels; }
 
-// Plane `plane` of an encoder buffer as a writable texture.
 static id<MTLTexture> av_plane(IOSurfaceRef surf, MTLPixelFormat format, NSUInteger plane) {
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                                   width:IOSurfaceGetWidthOfPlane(surf, plane)
@@ -241,16 +272,71 @@ static id<MTLTexture> av_plane(IOSurfaceRef surf, MTLPixelFormat format, NSUInte
     return [bs_metal_device() newTextureWithDescriptor:td iosurface:surf plane:plane];
 }
 
+static id<MTLTexture> av_plane_cached(CVMetalTextureCacheRef cache, CVPixelBufferRef pb, IOSurfaceRef surf,
+                                      MTLPixelFormat format, NSUInteger plane, CVMetalTextureRef *out_cv) {
+    *out_cv = NULL;
+    if (cache) {
+        const size_t pw = CVPixelBufferIsPlanar(pb)
+            ? CVPixelBufferGetWidthOfPlane(pb, plane)
+            : CVPixelBufferGetWidth(pb);
+        const size_t ph = CVPixelBufferIsPlanar(pb)
+            ? CVPixelBufferGetHeightOfPlane(pb, plane)
+            : CVPixelBufferGetHeight(pb);
+        NSDictionary *attrs = @{
+            (NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget),
+        };
+        CVMetalTextureRef cv_tex = NULL;
+        CVReturn r = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, pb, (__bridge CFDictionaryRef)attrs, format, pw, ph, plane, &cv_tex);
+        if (r == kCVReturnSuccess && cv_tex) {
+            id<MTLTexture> tex = CVMetalTextureGetTexture(cv_tex);
+            if (tex) {
+                *out_cv = cv_tex;
+                return tex;
+            }
+            CFRelease(cv_tex);
+        }
+    }
+    return av_plane(surf, format, plane);
+}
+
+static void release_ring_slot(BsAvRingSlot *slot) {
+    if (slot->cv_tex[0]) { CFRelease(slot->cv_tex[0]); slot->cv_tex[0] = NULL; }
+    if (slot->cv_tex[1]) { CFRelease(slot->cv_tex[1]); slot->cv_tex[1] = NULL; }
+    if (slot->pb) { CVPixelBufferRelease(slot->pb); slot->pb = NULL; }
+    slot->gpu_done = nil;
+    slot->gpu_failed = false;
+    slot->captured = false;
+}
+
 static void release_staged(BsAvWriter *s) {
-    if (s->staged_pb) {
+    if (s->has_staged) {
+        BsAvRingSlot *slot = &s->ring[s->staged_idx];
+        if (slot->gpu_done) dispatch_semaphore_wait(slot->gpu_done, DISPATCH_TIME_FOREVER);
+        release_ring_slot(slot);
+        s->has_staged = false;
+        s->staged_pb = NULL;
+        s->capture_ok = false;
+        if (s->in_flight_sem) dispatch_semaphore_signal(s->in_flight_sem);
+    } else if (s->staged_pb) {
         CVPixelBufferRelease(s->staged_pb);
         s->staged_pb = NULL;
+        s->capture_ok = false;
     }
-    s->capture_ok = false;
+}
+
+void bs_av_drain_async(BsAvWriter *s) {
+    if (s && s->encode_group) {
+        dispatch_group_wait(s->encode_group, DISPATCH_TIME_FOREVER);
+    }
 }
 
 void bs_av_capture_release(BsAvWriter *s) {
+    bs_av_drain_async(s);
     release_staged(s);
+    for (uint32_t i = 0; i < BS_AV_RING_MAX; ++i) {
+        release_ring_slot(&s->ring[i]);
+    }
     if (s->last_pb) {
         CVPixelBufferRelease(s->last_pb);
         s->last_pb = NULL;
@@ -268,20 +354,29 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
     }
     BsAvWriter *s = bs_av_slot_acquire(av_handle);
     id<MTLDevice> dev = bs_metal_device();
-    if (!s || s->failed || !dev) {
+    if (!s || s->failed || atomic_load(&s->async_failed) || !dev) {
         bs_av_slot_release(s);
         bs_err_set(err_buf, err_cap, "invalid AVAssetWriter handle or Metal device for the GPU canvas output");
         return false;
     }
     release_staged(s);
-    @autoreleasepool {
-        s->staged_pb = bs_av_alloc_pixel_buffer(s, true);
+    if (s->in_flight_sem) dispatch_semaphore_wait(s->in_flight_sem, DISPATCH_TIME_FOREVER);
+    if (s->failed || atomic_load(&s->async_failed)) {
+        if (s->in_flight_sem) dispatch_semaphore_signal(s->in_flight_sem);
+        bs_av_slot_release(s);
+        bs_err_set(err_buf, err_cap, "AVAssetWriter async encode failed on a prior frame");
+        return false;
     }
-    IOSurfaceRef surf = s->staged_pb ? CVPixelBufferGetIOSurface(s->staged_pb) : NULL;
+    CVPixelBufferRef pb = NULL;
+    @autoreleasepool {
+        pb = bs_av_alloc_pixel_buffer(s, true);
+    }
+    IOSurfaceRef surf = pb ? CVPixelBufferGetIOSurface(pb) : NULL;
     if (!surf) {
-        const bool had_pb = (s->staged_pb != NULL);
-        release_staged(s);
+        const bool had_pb = (pb != NULL);
+        if (pb) CVPixelBufferRelease(pb);
         s->failed = true;
+        if (s->in_flight_sem) dispatch_semaphore_signal(s->in_flight_sem);
         bs_av_slot_release(s);
         if (had_pb) {
             const char *no_surf = "staged CVPixelBuffer from AVAssetWriter pool has no backing IOSurface";
@@ -303,21 +398,67 @@ bool bs_av_stage_target(uint64_t av_handle, BsAvTarget *target, char *err_buf, s
         return false;
     }
     const BsAvLayout layout = av_layout(s->output);
+    const uint32_t idx = s->stage_slot;
+    s->stage_slot = (idx + 1u) % BS_AV_RING_MAX;
+    BsAvRingSlot *slot = &s->ring[idx];
+    release_ring_slot(slot);
+    slot->pb = pb;
     target->output = s->output;
     target->straight_alpha = s->straight_alpha;
-    target->dst = av_plane(surf, layout.plane[0], 0);
-    if (layout.plane[1] != MTLPixelFormatInvalid) target->chroma = av_plane(surf, layout.plane[1], 1);
+    target->yuv_frame = s->capture_frame_ix;
+    target->dst = av_plane_cached(s->tex_cache, pb, surf, layout.plane[0], 0, &slot->cv_tex[0]);
+    if (layout.plane[1] != MTLPixelFormatInvalid) {
+        target->chroma = av_plane_cached(s->tex_cache, pb, surf, layout.plane[1], 1, &slot->cv_tex[1]);
+    }
     const bool ok = target->dst && (target->chroma || layout.plane[1] == MTLPixelFormatInvalid);
     if (!ok) {
         *target = (BsAvTarget){0};
-        release_staged(s);
+        release_ring_slot(slot);
         s->failed = true;
+        if (s->in_flight_sem) dispatch_semaphore_signal(s->in_flight_sem);
         const char *wrap_err = "failed wrapping the staged CVPixelBuffer's IOSurface as a Metal texture";
         bs_av_set_error(wrap_err);
         bs_err_set(err_buf, err_cap, wrap_err);
+    } else {
+        s->staged_idx = idx;
+        s->staged_pb = pb;
+        s->has_staged = true;
+        s->capture_ok = false;
     }
     bs_av_slot_release(s);
     return ok;
+}
+
+bool bs_av_is_async_handle(uint64_t av_handle) {
+    if (!av_handle) return false;
+    if (bs_yuv420_is_handle(av_handle)) return true;
+    const uint64_t low = av_handle & 0xFFuLL;
+    return low > 0uLL && low <= 16uLL;
+}
+
+bool bs_av_attach_cb(uint64_t av_handle, id<MTLCommandBuffer> cb) {
+    if (!av_handle || !cb) return false;
+    if (bs_yuv420_is_handle(av_handle)) return bs_yuv420_attach_cb(av_handle, cb);
+    if ((av_handle & 255) > RGB_BASE) return false;
+    BsAvWriter *s = bs_av_slot_acquire(av_handle);
+    if (!s || !s->has_staged) {
+        bs_av_slot_release(s);
+        return false;
+    }
+    BsAvRingSlot *slot = &s->ring[s->staged_idx];
+    dispatch_semaphore_t done_sem = dispatch_semaphore_create(0);
+    slot->gpu_done = done_sem;
+    slot->gpu_failed = false;
+    bool *failed_ptr = &slot->gpu_failed;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted || done.error != nil) {
+            *failed_ptr = true;
+            bs_av_set_error_ns(@"Metal capture command buffer failed", done.error);
+        }
+        dispatch_semaphore_signal(done_sem);
+    }];
+    bs_av_slot_release(s);
+    return true;
 }
 
 // Only the canvas calls this, under its post-pass lock. Both textures are unorm views:
@@ -424,8 +565,10 @@ void bs_av_mark_captured(uint64_t av_handle, bool ok) {
     }
     BsAvWriter *s = bs_av_slot_acquire(av_handle);
     if (!s) return;
-    if (ok) {
+    if (ok && s->has_staged) {
+        s->ring[s->staged_idx].captured = true;
         s->capture_ok = true;
+        s->capture_frame_ix += 1u;
     } else {
         release_staged(s);
     }
@@ -446,6 +589,10 @@ BLOODSHOT_EXPORT uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_
         if (!rgb_receipt(handle,bgra,length,hex,capacity,digest)) return 0;
     } else {
         BsAvWriter *s = bs_av_slot_acquire(handle);
+        if (s && s->has_staged && s->ring[s->staged_idx].gpu_done) {
+            dispatch_semaphore_wait(s->ring[s->staged_idx].gpu_done, DISPATCH_TIME_FOREVER);
+            s->ring[s->staged_idx].gpu_done = nil;
+        }
         CVPixelBufferRef pb = s && s->capture_ok ? s->staged_pb : NULL;
         if (!pb || CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
             bs_av_slot_release(s);
@@ -479,65 +626,118 @@ BLOODSHOT_EXPORT uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_av_commit_captured(uint64_t handle) {
+    if (bs_yuv420_is_handle(handle)) {
+        return bs_yuv420_commit_async(handle) ? 1uLL : 0uLL;
+    }
     BsAvWriter *s = bs_av_slot_acquire(handle);
-    if (!s || s->failed) {
+    if (!s || s->failed || atomic_load(&s->async_failed)) {
         bs_av_slot_release(s);
         bs_av_set_error("invalid AVAssetWriter handle in commit_captured");
         return 0uLL;
     }
-    CVPixelBufferRef pb = s->staged_pb;
-    const bool captured = s->capture_ok;
+    if (!s->has_staged) {
+        s->failed = true;
+        bs_av_slot_release(s);
+        bs_av_set_error("the GPU canvas did not capture a frame into the staged CVPixelBuffer");
+        return 0uLL;
+    }
+    const uint32_t idx = s->staged_idx;
+    BsAvRingSlot *slot = &s->ring[idx];
+    CVPixelBufferRef pb = slot->pb;
+    CVMetalTextureRef cv0 = slot->cv_tex[0];
+    CVMetalTextureRef cv1 = slot->cv_tex[1];
+    dispatch_semaphore_t gpu_done = slot->gpu_done;
+    bool *gpu_failed_ptr = &slot->gpu_failed;
+    const bool captured = slot->captured && s->capture_ok;
+    slot->pb = NULL;
+    slot->cv_tex[0] = NULL;
+    slot->cv_tex[1] = NULL;
+    slot->gpu_done = nil;
+    slot->captured = false;
+    s->has_staged = false;
     s->staged_pb = NULL;
     s->capture_ok = false;
+
     if (!captured || !pb) {
+        if (gpu_done) dispatch_semaphore_wait(gpu_done, DISPATCH_TIME_FOREVER);
+        if (cv0) CFRelease(cv0);
+        if (cv1) CFRelease(cv1);
         if (pb) CVPixelBufferRelease(pb);
+        if (s->in_flight_sem) dispatch_semaphore_signal(s->in_flight_sem);
         s->failed = true;
         bs_av_slot_release(s);
         bs_av_set_error("the GPU canvas did not capture a frame into the staged CVPixelBuffer");
         return 0uLL;
     }
 
-    bool ok = false;
-    @autoreleasepool {
-        CMTime pts;
-        if (!bs_av_frame_ready(s, &pts)) {
+    dispatch_group_enter(s->encode_group);
+    dispatch_async(s->encode_queue, ^{
+        @autoreleasepool {
+            if (gpu_done) dispatch_semaphore_wait(gpu_done, DISPATCH_TIME_FOREVER);
+            if (*gpu_failed_ptr) {
+                atomic_store(&s->async_failed, true);
+            } else if (!atomic_load(&s->async_failed) && !s->failed) {
+                CMTime pts;
+                if (!bs_av_frame_ready(s, &pts)) {
+                    atomic_store(&s->async_failed, true);
+                } else {
+                    bs_av_attach_bt709(pb);
+                    if (av_layout(s->output).plane[1] != MTLPixelFormatInvalid) {
+                        CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
+                                              kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+                        CVBufferSetAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey,
+                                              kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+                    }
+                    if (!bs_av_append_frame(s, pb, pts, @"AVAssetWriter appendPixelBuffer failed")) {
+                        atomic_store(&s->async_failed, true);
+                    } else {
+                        if (s->last_pb) CVPixelBufferRelease(s->last_pb);
+                        s->last_pb = CVPixelBufferRetain(pb);
+                    }
+                }
+            }
+            if (cv0) CFRelease(cv0);
+            if (cv1) CFRelease(cv1);
             CVPixelBufferRelease(pb);
-        } else {
-            bs_av_attach_bt709(pb);
-            if (av_layout(s->output).plane[1] != MTLPixelFormatInvalid) {
-                CVBufferSetAttachment(pb, kCVImageBufferChromaLocationTopFieldKey,
-                                      kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
-                CVBufferSetAttachment(pb, kCVImageBufferChromaLocationBottomFieldKey,
-                                      kCVImageBufferChromaLocation_Left, kCVAttachmentMode_ShouldPropagate);
+            if (s->tex_cache && (s->frame_ix & 15) == 0) {
+                CVMetalTextureCacheFlush(s->tex_cache, 0);
             }
-            if (!bs_av_append_frame(s, pb, pts, @"AVAssetWriter appendPixelBuffer failed")) {
-                CVPixelBufferRelease(pb);
-            } else {
-                // Kept for repeat_last: a held frame is appended again, not redrawn.
-                if (s->last_pb) CVPixelBufferRelease(s->last_pb);
-                s->last_pb = pb;
-                ok = true;
-            }
+            if (s->in_flight_sem) dispatch_semaphore_signal(s->in_flight_sem);
+            dispatch_group_leave(s->encode_group);
         }
-    }
+    });
     bs_av_slot_release(s);
-    return ok ? 1uLL : 0uLL;
+    return 1uLL;
 }
 
 BLOODSHOT_EXPORT uint64_t bloodshot_av_repeat_last(uint64_t handle) {
+    if (bs_yuv420_is_handle(handle)) {
+        return bs_yuv420_repeat_async(handle) ? 1uLL : 0uLL;
+    }
     BsAvWriter *s = bs_av_slot_acquire(handle);
-    if (!s || s->failed || !s->last_pb) {
+    if (!s || s->failed || atomic_load(&s->async_failed) || s->capture_frame_ix == 0u) {
         bs_av_slot_release(s);
         bs_av_set_error("invalid AVAssetWriter handle or missing previous frame in repeat_last");
         return 0uLL;
     }
-    bool ok = false;
-    @autoreleasepool {
-        CMTime pts;
-        if (bs_av_frame_ready(s, &pts)) {
-            ok = bs_av_append_frame(s, s->last_pb, pts, @"AVAssetWriter appendPixelBuffer (repeat_last) failed");
+    dispatch_group_enter(s->encode_group);
+    dispatch_async(s->encode_queue, ^{
+        @autoreleasepool {
+            if (!atomic_load(&s->async_failed) && !s->failed) {
+                if (!s->last_pb) {
+                    atomic_store(&s->async_failed, true);
+                    bs_av_set_error("missing previous frame in repeat_last");
+                } else {
+                    CMTime pts;
+                    if (!bs_av_frame_ready(s, &pts) ||
+                        !bs_av_append_frame(s, s->last_pb, pts, @"AVAssetWriter appendPixelBuffer (repeat_last) failed")) {
+                        atomic_store(&s->async_failed, true);
+                    }
+                }
+            }
+            dispatch_group_leave(s->encode_group);
         }
-    }
+    });
     bs_av_slot_release(s);
-    return ok ? 1uLL : 0uLL;
+    return 1uLL;
 }

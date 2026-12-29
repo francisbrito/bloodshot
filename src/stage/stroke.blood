@@ -1,0 +1,152 @@
+namespace bloodshot
+
+pub const STROKE_SMOOTH: u32 = 0u32
+pub const STROKE_PENCIL: u32 = 1u32
+pub const STROKE_CRAYON: u32 = 2u32
+pub const STAGE_MAX_STROKE_POINTS: u64 = 262144
+pub const STAGE_MAX_STROKE_RUNS: u64 = 16384
+pub const STAGE_MAX_STROKED_TRIS: u64 = 1048576
+pub const TRI_STROKE_RUN: u32 = 2147483648u32
+
+priv const STROKE_MARKER_ALPHA: f32 = 0.00001
+
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct StrokePoint {
+    pub x: f32
+    pub y: f32
+    pub radius: f16
+    pub pad: u16
+    pub color: u32
+    pub stroke_id: u32
+    pub arc_len: f32
+}
+
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct StrokeRun {
+    pub first: u32
+    pub count: u32
+    pub style: u32
+    pub boil_amp: f32
+    pub boil_step: u32
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+pub struct StrokeQueue {
+    pub points: Vec<StrokePoint>
+    pub runs: Vec<StrokeRun>
+    pub owner: u64
+    pub marker: u64
+    pub strokes: u32
+}
+
+pub fn StrokeQueue.new() -> StrokeQueue {
+    StrokeQueue {
+        points: Vec.with_capacity(STAGE_MAX_STROKE_POINTS)
+        runs: Vec.with_capacity(STAGE_MAX_STROKE_RUNS)
+        owner: 0u64
+        marker: 0u64
+        strokes: 0u32
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn StrokeQueue.clear(mut q: StrokeQueue) {
+    q.points.clear()
+    q.runs.clear()
+    q.owner = 0u64
+    q.marker = 0u64
+    q.strokes = 0u32
+}
+
+@budget(max_heap_allocs: 0)
+pub fn run_marked(tris: [ui.engine.TriInst]) -> bool {
+    for t in tris {
+        if (std.simd.u32x4.to_array(t.meta)[1] & TRI_QUEUED_RUN) != 0u32 { return true }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Stage.stroke_points(mut st: Stage, points: [StrokePoint], style: u32, boil_amp: f32, boil_step: u32) {
+    if points.len < 2 { return }
+    let amp = if std.f32.is_finite(boil_amp) && boil_amp > 0.0 { boil_amp } else { 0.0 }
+    if style > STROKE_CRAYON || st.stroke_queue.points.len() + points.len > STAGE_MAX_STROKE_POINTS {
+        st.dropped += 1
+        return
+    }
+    let owner = st.layers.len() * 2 + (if st.layer_open { 1u64 } else { 0u64 })
+    let extend = false
+    let n = st.stroke_queue.runs.len()
+    if n > 0 && st.stroke_queue.owner == owner && st.stroke_queue.marker + 1 == st.tris.len() {
+        let last = st.stroke_queue.runs[n - 1]
+        extend = last.style == style && last.boil_amp == amp && last.boil_step == boil_step
+    }
+    if !extend && (n >= STAGE_MAX_STROKE_RUNS || st.tris.len() >= st.tri_limit()) {
+        st.dropped += 1
+        return
+    }
+    let run = if extend { st.stroke_queue.runs[n - 1] } else {
+        StrokeRun {
+            first: st.stroke_queue.points.len().to_u32()
+            count: 0u32
+            style
+            boil_amp: amp
+            boil_step
+            x0: 1.0e30
+            y0: 1.0e30
+            x1: -1.0e30
+            y1: -1.0e30
+        }
+    }
+    let x0 = run.x0
+    let y0 = run.y0
+    let x1 = run.x1
+    let y1 = run.y1
+    let start: u64 = 0
+    let arc: f32 = 0.0
+    for i in 0..points.len {
+        let p = points[i]
+        if i == 0 || p.stroke_id != points[i - 1].stroke_id {
+            st.stroke_queue.strokes += 1u32
+            start = i
+            arc = 0.0
+        } else {
+            let dx = p.x - points[i - 1].x
+            let dy = p.y - points[i - 1].y
+            arc += std.f32.sqrt(dx * dx + dy * dy)
+        }
+        let ends = i + 1 == points.len || points[i + 1].stroke_id != p.stroke_id
+        let closes = ends && i > start && p.x == points[start].x && p.y == points[start].y
+        let reach = std.num.max<f32>(p.radius.to_f32(), 0.0) + amp + 1.0
+        x0 = std.num.min<f32>(x0, p.x - reach)
+        y0 = std.num.min<f32>(y0, p.y - reach)
+        x1 = std.num.max<f32>(x1, p.x + reach)
+        y1 = std.num.max<f32>(y1, p.y + reach)
+        st.stroke_queue.points.push(StrokePoint {
+            pad: 0u16
+            stroke_id: st.stroke_queue.strokes
+            arc_len: if closes { 0.0 } else { arc }
+            ..p
+        })
+    }
+    let index = if extend { n - 1 } else { n }
+    let next = StrokeRun { count: run.count + points.len.to_u32(), x0, y0, x1, y1, ..run }
+    let ink = ui.Color.from_rgb(0x000000u32, 1.0)
+    let base = ui.engine.tri_solid(x0, y0, x1, y0, x0, y1, ink, STROKE_MARKER_ALPHA, ui.engine.NO_CLIP, TRI_STROKE_RUN)
+    let marker = ui.engine.TriInst {
+        meta: std.simd.u32x4.from_array([ui.engine.NO_CLIP, TRI_STROKE_RUN, index.to_u32(), 0u32])
+        ..base
+    }
+    if extend {
+        st.stroke_queue.runs[index] = next
+        st.tris[st.stroke_queue.marker] = marker
+    } else {
+        st.stroke_queue.runs.push(next)
+        st.stroke_queue.owner = owner
+        st.stroke_queue.marker = st.tris.len()
+        st.tris.push(marker)
+    }
+}

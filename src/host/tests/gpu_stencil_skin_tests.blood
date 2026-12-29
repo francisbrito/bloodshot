@@ -1,0 +1,119 @@
+/// Canvas stencil clipping and the instanced skin host calls on the real GPU.
+namespace bloodshot
+
+priv const STENCIL_W: u64 = 64
+
+priv fn stencil_quad(mut out: Vec<ui.engine.TriInst>, x0: f32, y0: f32, x1: f32, y1: f32, rgb: u32, alpha: f32, bits: u32) {
+    let ink = ui.Color.from_rgb(rgb, 1.0)
+    out.push(ui.engine.tri_inst(x0, y0, x1, y0, x1, y1, ink, ink, ink, alpha, ui.engine.NO_CLIP, bits))
+    out.push(ui.engine.tri_inst(x0, y0, x1, y1, x0, y1, ink, ink, ink, alpha, ui.engine.NO_CLIP, bits))
+}
+
+priv fn stencil_scene(unit: f32) -> Vec<ui.engine.TriInst> {
+    let tris: Vec<ui.engine.TriInst> = []
+    let half = 32.0 * unit
+    let full = 64.0 * unit
+    stencil_quad(mut tris, 0.0, 0.0, half, full, 0x000000u32, 0.0, TRI_STENCIL_WRITE)
+    stencil_quad(mut tris, 0.0, 0.0, full, full, 0xff0000u32, 1.0, TRI_STENCIL_TEST)
+    stencil_quad(mut tris, half, 0.0, full, half, 0x000000u32, 0.0, TRI_STENCIL_WRITE)
+    stencil_quad(mut tris, 0.0, 0.0, full, full, 0x00ff00u32, 1.0, TRI_STENCIL_TEST)
+    tris
+}
+
+priv fn stencil_pixel(bgra: buf<u8>, x: u64, y: u64) -> (u8, u8, u8) {
+    let o = (y * STENCIL_W + x) * 4
+    (std.buf.get<u8>(bgra, o + 2), std.buf.get<u8>(bgra, o + 1), std.buf.get<u8>(bgra, o))
+}
+
+priv fn stencil_frame(tris: [ui.engine.TriInst], scale: f32, other: u64) -> Option<buf<u8>> needs { ui.WindowHost, Host } {
+    let sh = ui.Window.open(1.0, 1.0, "stencil", ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    defer sh.close()
+    let blank: [f32; 0] = []
+    let quads: [ui.engine.QuadInst; 0] = []
+    let images: [ui.engine.ImageInst; 0] = []
+    let picture: [u64; 3] = [0; 3]
+    assert Host.canvas_begin(0u64, 0u32, 0.0, 0u32) == 1u64
+    assert Host.canvas_arm_base(sh.host_handle(), 64u32, 64u32, scale, blank, 0u32, 0u32, 1u32, blank, blank, 0u32) == 1u64
+    assert Host.canvas_try_batch(quads, tris, images, other, picture) == 1u64
+    if Host.canvas_finish() == 0u64 { return .None }
+    let bytes = STENCIL_W * STENCIL_W * 4
+    let bgra = std.buf.filled<u8>(bytes, 0u8)
+    let sl = std.buf.slice_mut<u8>(mut bgra, 0, bytes)
+    assert Host.canvas_read_bgra(mut sl, 64u32, 64u32) == 1u64
+    .Some(move bgra)
+}
+
+test "bloodshot.gpu: stencil masks clip on a memoryless depth-stencil attachment" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        for scale in [1.0f32, 2.0f32] {
+            let tris = stencil_scene(1.0 / scale)
+            let .Some(bgra) = stencil_frame(tris.view_of(), scale, 0u64) else {
+                fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "stencil frame"))
+            }
+            let (ar, ag, ab) = stencil_pixel(bgra, 16, 48)
+            assert ar >= 250u8 && ag <= 5u8 && ab <= 5u8
+            let (br, bg, bb) = stencil_pixel(bgra, 48, 16)
+            assert br <= 5u8 && bg >= 250u8 && bb <= 5u8
+            let (cr, cg, cb) = stencil_pixel(bgra, 16, 16)
+            assert cr >= 250u8 && cg <= 5u8 && cb <= 5u8
+            let (dr, dg, db) = stencil_pixel(bgra, 48, 48)
+            assert dr <= 5u8 && dg <= 5u8 && db <= 5u8
+        }
+        let out: [u64; 3] = [0; 3]
+        assert Host.canvas_mesh_attachment(mut out) == 1u64
+        assert out[0] == 260u64 && out[1] == 3u64 && out[2] == 0u64
+    }
+}
+
+test "bloodshot.gpu: stencil triangles fail the frame where the canvas cannot clip them" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let tris = stencil_scene(1.0)
+        assert stencil_frame(tris.view_of(), 1.0, 1u64) is .None
+        assert c_last_error_str(HostErrorChannel.Canvas).contains("stencil")
+    }
+}
+
+priv fn skin_vertex(x: f32, y: f32) -> SkinRestVertex {
+    SkinRestVertex {
+        x, y, r: 1.0f32.to_f16(), g: 0.0f32.to_f16(), b: 0.0f32.to_f16(), a: 1.0f32.to_f16()
+        bone_idx: 0u32, bone_weight: 255u32
+        part_z: 0u16, flags: 0u16
+    }
+}
+
+test "bloodshot.gpu: two skinned instances draw at their own bones" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let verts = [skin_vertex(0.0, 0.0), skin_vertex(16.0, 0.0), skin_vertex(16.0, 16.0), skin_vertex(0.0, 16.0)]
+        let opaque: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        let none: [u32; 0] = []
+        let outside: [u32; 3] = [0u32, 1u32, 4u32]
+        assert Host.skin_mesh_upload(verts, outside, none, 0u32) == 0u64
+        let mesh = Host.skin_mesh_upload(verts, opaque, none, 0u32)
+        assert mesh != 0u64
+        defer Host.skin_mesh_release(mesh)
+        let bones = [
+            SkinBone { m00: 1.0, m01: 0.0, tx: 8.0, m10: 0.0, m11: 1.0, ty: 8.0 }
+            SkinBone { m00: 1.0, m01: 0.0, tx: 40.0, m10: 0.0, m11: 1.0, ty: 40.0 }
+        ]
+        let instances = [
+            SkinInstance { bone_offset: 0u32, base_z: 0u16, boil_step: 0u8, flags: 0u8 }
+            SkinInstance { bone_offset: 1u32, base_z: 0u16, boil_step: 0u8, flags: 0u8 }
+        ]
+        let past = [SkinInstance { bone_offset: 2u32, base_z: 0u16, boil_step: 0u8, flags: 0u8 }]
+        assert Host.skin_ring_write(mesh, bones, past) == 0u64
+        let slot = Host.skin_ring_write(mesh, bones, instances)
+        assert slot != 0u64
+        let bytes = STENCIL_W * STENCIL_W * 4
+        let bgra = std.buf.filled<u8>(bytes, 0u8)
+        let sl = std.buf.slice_mut<u8>(mut bgra, 0, bytes)
+        assert Host.skin_encode(mesh, slot, 2u32, 0.0, 64u32, 64u32, mut sl) == 1u64
+        let (ar, _, _) = stencil_pixel(bgra, 16, 16)
+        let (br, _, _) = stencil_pixel(bgra, 48, 48)
+        let (cr, _, _) = stencil_pixel(bgra, 48, 16)
+        assert ar >= 250u8 && br >= 250u8 && cr <= 5u8
+    }
+}

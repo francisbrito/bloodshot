@@ -89,6 +89,8 @@ static void cv_wrote(id<MTLTexture> dst, id<MTLTexture> av_dst, id<MTLTexture> _
     const BsDualTex t = g_cv.frame;
     g_cv.frame = g_cv.alt;
     g_cv.alt = t;
+    g_cv.frame_ring[g_cv.ring_idx] = g_cv.frame;
+    g_cv.alt_ring[g_cv.ring_idx] = g_cv.alt;
     *cur = nil;
 }
 
@@ -139,9 +141,8 @@ static bool cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTL
     const bool emits = !g_cv.blur_on || blur_last;  // this pass ends with the finished frame
     const bool run_lens = (g_cv.tails & BS_TAIL_LENS) != 0u;
     const bool run_cinema = emits && (g_cv.tails & BS_TAIL_CINEMA) != 0u;
-    // Keep premultiplied light through every effect. Only the final transfer into a
-    // transparent ProRes buffer converts to straight alpha.
-    id<MTLTexture> av_dst = emits && !g_cv.av.straight_alpha ? g_cv.av.dst : nil;
+    const bool av_nv12 = g_cv.av.output == BS_OUT_420_8 && g_cv.av.chroma != nil;
+    id<MTLTexture> av_dst = emits && !g_cv.av.straight_alpha && !av_nv12 ? g_cv.av.dst : nil;
     id<MTLTexture> cur = base;  // nil: g_cv.frame
     bool in_av = false;
     BsLensCache *cache = run_lens && g_cv.blur_on ? &g_replay.lens : NULL;
@@ -212,6 +213,9 @@ static bool cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTL
         }
         if (g_cv.av.yuv_buf) {
             if (!bs_av_encode_yuv420p(cb, from, g_cv.av.yuv_buf, w, h, g_cv.av.yuv_frame, cur == nil, bs_cv_err, sizeof(bs_cv_err)))
+                return false;
+        } else if (av_nv12) {
+            if (!bs_av_encode_nv12(cb, from, g_cv.av.dst, g_cv.av.chroma, w, h, g_cv.av.yuv_frame, cur == nil, bs_cv_err, sizeof(bs_cv_err)))
                 return false;
         } else if (g_cv.av.straight_alpha) {
             if (!bs_av_encode_straight(cb, from, g_cv.av.dst, cur == nil, bs_cv_err, sizeof(bs_cv_err))) return false;
@@ -288,15 +292,18 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
                 .err_buf = bs_cv_err, .err_cap = sizeof(bs_cv_err) })) return false;
         if (cards && !bs_cards_encode(cb, &g_cv.cards, g_cv.exposure.plate.tex,
                                       bs_cv_err, sizeof(bs_cv_err))) return false;
+        const bool defer_tails = g_cv.is_final && !g_cv.deep && !g_cv.linear && !g_cv.blur_on &&
+                                 bs_av_is_async_handle(g_cv.av_handle);
         const MTLRegion all = MTLRegionMake2D(0, 0, g_cv.width, g_cv.height);
         if (g_cv.sh_count == 0u) {
-            if (g_cv.is_final && !g_cv.deep) return cv_encode_tails(cb, src, nil);
+            if (g_cv.is_final && !g_cv.deep && !defer_tails) return cv_encode_tails(cb, src, nil);
             if (!g_cv.deep && !cv_blit(cb, src, g_cv.frame.srgb, all)) return false;
         } else {
             if (!cv_blit(cb, src, g_cv.frame.srgb, all) || !cv_encode_shader(cb, &g_cv.frame)) return false;
             src = g_cv.frame.srgb;
         }
         if (g_cv.deep && !bs_film_load(&g_cv, cb, src, bs_cv_err, sizeof(bs_cv_err))) return false;
+        if (defer_tails) return true;
         break;
     }
     case BS_CV_LAYER: {
@@ -359,6 +366,9 @@ bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> s
     case BS_CV_HUD:
         return cv_encode_tails(cb, nil, src);
     }
+    const bool defer_tails = g_cv.is_final && !g_cv.deep && !g_cv.linear && !g_cv.blur_on &&
+                             bs_av_is_async_handle(g_cv.av_handle);
+    if (defer_tails) return true;
     return !g_cv.is_final || cv_encode_tails(cb, nil, nil);
 }
 
@@ -442,10 +452,19 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_begin(uint64_t av_handle, uint32_t bl
         g_cv.blur_weight = blur_weight;
         g_cv.blur_flags = blur_flags;
         g_cv.deep = deep;
+        if (!g_cv.blur_on && !deep && bs_av_is_async_handle(av_handle)) {
+            g_cv.ring_idx = (g_cv.ring_idx + 1u) % 3u;
+        } else {
+            g_cv.ring_idx = 0u;
+        }
+        g_cv.frame = g_cv.frame_ring[g_cv.ring_idx];
+        g_cv.alt = g_cv.alt_ring[g_cv.ring_idx];
         ok = !torn;
         if (ok && av_handle != 0uLL && (ok = bs_av_stage_target(av_handle, &g_cv.av, bs_cv_err, sizeof(bs_cv_err)))) {
             g_cv.av_handle = av_handle;
-            if ((g_cv.av.output != BS_OUT_BGRA8) != deep) {
+            const bool allow_8 = g_cv.av.output == BS_OUT_BGRA8 || g_cv.av.output == BS_OUT_420_8;
+            const bool allow_deep = g_cv.av.output != BS_OUT_BGRA8;
+            if (deep ? !allow_deep : !allow_8) {
                 bs_cv_fail(deep ? "the float canvas needs an encoder opened for it"
                                 : "this encoder takes only frames from the float canvas");
                 bs_cv_end_frame_locked(false);
@@ -462,6 +481,8 @@ static bool cv_ensure_textures(uint32_t w, uint32_t h) {
         bs_cv_fail("failed allocating GPU canvas frame textures");
         return false;
     }
+    g_cv.frame_ring[g_cv.ring_idx] = g_cv.frame;
+    g_cv.alt_ring[g_cv.ring_idx] = g_cv.alt;
     if (g_cv.blur_on && !g_cv.deep && !(g_cv.blur_minmax && g_cv.blur_accum.width == w && g_cv.blur_accum.height == h)) {
         const MTLTextureUsage rw = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         g_cv.blur_accum = bs_metal_texture(bs_canvas_format(BS_CANVAS_SUM), w, h, bs_canvas_usage(BS_CANVAS_SUM), 1u);
@@ -667,14 +688,15 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_finish(void) {
         const bool emits = !g_cv.blur_on || blur_last;
         const bool has_work = g_cv.linear || g_cv.isolation.active || (g_cv.tails & BS_TAIL_LENS) != 0u || g_cv.blur_on
             || (emits && ((g_cv.tails & BS_TAIL_CINEMA) != 0u || g_cv.av.dst != nil || g_cv.av.yuv_buf != nil || g_cv.deep));
+        const bool async_out = emits && bs_av_is_async_handle(g_cv.av_handle) && !g_cv.linear_receipt && !g_cv.av_linear_receipt;
         if (!bs_cv_completed_locked()) {
             bs_cv_fail("GPU canvas flush did not complete");
         } else if (g_cv.tails_done || !has_work) {
-            ok = !emits || bs_cv_submit_locked();
+            ok = !emits || (async_out ? bs_cv_submit_async_locked(g_cv.av_handle) : bs_cv_submit_locked());
         } else {
-            // A skipped final layer still owes the shutter its tails.
             if (!g_replay.batch) g_replay.batch = [bs_metal_queue() commandBuffer];
-            ok = g_replay.batch && cv_encode_tails(g_replay.batch, nil, nil) && bs_cv_submit_locked();
+            ok = g_replay.batch && cv_encode_tails(g_replay.batch, nil, nil) &&
+                 (async_out ? bs_cv_submit_async_locked(g_cv.av_handle) : bs_cv_submit_locked());
         }
         if (ok && g_cv.linear_receipt && !cv_verify_linear_receipt(&g_cv.frame, g_cv.width, g_cv.height)) {
             ok = false;

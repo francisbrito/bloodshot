@@ -302,4 +302,35 @@ enum { PixelOrder_Rgba8 = 0, PixelOrder_Bgra8 = 1 };
 _Static_assert(sizeof(PixelOrder) == 4, "PixelOrder: size");
 _Static_assert(_Alignof(PixelOrder) == 4, "PixelOrder: align");
 
+typedef struct StrokePoint {
+    blood_f32x2 pos;
+    _Float16 radius;
+    uint16_t pad;
+    uint8_t color[4];
+    uint32_t stroke_id;
+    float arc_len;
+} StrokePoint;
+_Static_assert(sizeof(StrokePoint) == 24, "StrokePoint: size");
+_Static_assert(_Alignof(StrokePoint) == 8, "StrokePoint: align");
+_Static_assert(offsetof(StrokePoint, pos) == 0, "StrokePoint.pos: offset");
+_Static_assert(offsetof(StrokePoint, radius) == 8, "StrokePoint.radius: offset");
+_Static_assert(offsetof(StrokePoint, color) == 12, "StrokePoint.color: offset");
+_Static_assert(offsetof(StrokePoint, stroke_id) == 16, "StrokePoint.stroke_id: offset");
+_Static_assert(offsetof(StrokePoint, arc_len) == 20, "StrokePoint.arc_len: offset");
+
+typedef struct StrokeQuadUniforms {
+    uint32_t point_count;
+    uint32_t cap_style;
+    uint32_t join_style;
+    uint32_t style_mode;
+    float miter_limit;
+    float aa_margin;
+    float z_ndc;
+    float grain_seed;
+    float boil_amp;
+    uint32_t boil_step;
+} StrokeQuadUniforms;
+_Static_assert(sizeof(StrokeQuadUniforms) == 40, "StrokeQuadUniforms: size");
+_Static_assert(_Alignof(StrokeQuadUniforms) == 4, "StrokeQuadUniforms: align");
+
 #endif
