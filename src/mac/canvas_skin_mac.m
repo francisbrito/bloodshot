@@ -85,13 +85,19 @@ bool bs_skin_ring_write(BsSkinRing *ring, id<MTLDevice> device,
     if (b_bytes > ring->bone_cap || h_bytes > ring->header_cap) {
         const size_t new_b = b_bytes > ring->bone_cap ? b_bytes : ring->bone_cap;
         const size_t new_h = h_bytes > ring->header_cap ? h_bytes : ring->header_cap;
+        id<MTLBuffer> bone_slots[BS_SKIN_RING_SLOTS] = {nil};
+        id<MTLBuffer> header_slots[BS_SKIN_RING_SLOTS] = {nil};
         for (uint32_t s = 0; s < BS_SKIN_RING_SLOTS; ++s) {
-            ring->bone_slots[s] = [device newBufferWithLength:new_b options:MTLResourceStorageModeShared];
-            ring->header_slots[s] = [device newBufferWithLength:new_h options:MTLResourceStorageModeShared];
-            if (!ring->bone_slots[s] || !ring->header_slots[s]) {
+            bone_slots[s] = [device newBufferWithLength:new_b options:MTLResourceStorageModeShared];
+            header_slots[s] = [device newBufferWithLength:new_h options:MTLResourceStorageModeShared];
+            if (!bone_slots[s] || !header_slots[s]) {
                 bs_err_set(err, cap, "failed allocating 3-slot bone-palette ring buffer");
                 return false;
             }
+        }
+        for (uint32_t s = 0; s < BS_SKIN_RING_SLOTS; ++s) {
+            ring->bone_slots[s] = bone_slots[s];
+            ring->header_slots[s] = header_slots[s];
         }
         ring->bone_cap = new_b;
         ring->header_cap = new_h;
