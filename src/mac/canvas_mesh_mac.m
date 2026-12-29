@@ -356,6 +356,11 @@ static bool encode_ordered_runs(id<MTLRenderCommandEncoder> enc, id<MTLDevice> d
     return true;
 }
 
+static void bind_target_px(id<MTLRenderCommandEncoder> enc, id<MTLTexture> target) {
+    const float target_px[2] = { (float)target.width, (float)target.height };
+    [enc setFragmentBytes:target_px length:sizeof(target_px) atIndex:4];
+}
+
 static id<MTLRenderCommandEncoder> mesh_pass(id<MTLCommandBuffer> cb, id<MTLTexture> resolve) {
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = g_mr.msaa_color;
@@ -511,7 +516,7 @@ bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
             const ClipRect unused_clip = {0}; // quad_fs binding 2; cv_batchable rejects UI_FLAG_CLIP_INDEX
             [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-            [enc setFragmentBytes:&u.viewport_pt length:sizeof(u.viewport_pt) atIndex:4];
+            bind_target_px(enc, target);
             [enc setRenderPipelineState:g_mr.quad_1x];
             [enc setVertexBytes:quads length:nq * sizeof(*quads) atIndex:0];
             [enc setFragmentBytes:quads length:nq * sizeof(*quads) atIndex:0];
@@ -556,7 +561,7 @@ bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
     const FrameUniforms u = { { (float)target.width / scale, (float)target.height / scale }, scale, 0 };
     [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-    [enc setFragmentBytes:&u.viewport_pt length:sizeof(u.viewport_pt) atIndex:4];
+    bind_target_px(enc, target);
     if (nq) {
         const ClipRect unused_clip = {0};
         [enc setRenderPipelineState:g_mr.quad_4x];
@@ -594,7 +599,7 @@ bool bs_mesh_encode(BsLayerMesh *mesh, id<MTLCommandBuffer> cb, id<MTLTexture> t
     const FrameUniforms u = { { (float)target.width / mesh->scale, (float)target.height / mesh->scale }, mesh->scale, 0 };
     [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-    [enc setFragmentBytes:&u.viewport_pt length:sizeof(u.viewport_pt) atIndex:4];
+    bind_target_px(enc, target);
     const bool ok = encode_triangles_hw(enc, target.device, mesh->buffer, (const TriInst *)mesh->buffer.contents, mesh->count, &u, err, cap);
     [enc endEncoding];
     if (!ok) return false;
@@ -654,7 +659,7 @@ bool bs_skin_encode(const BsSkinMesh *mesh, const BsSkinRing *ring, uint32_t slo
         .instance_count = char_count,
     };
     [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
-    [enc setFragmentBytes:&u.viewport_pt length:sizeof(u.viewport_pt) atIndex:4];
+    bind_target_px(enc, target);
     draw_skin(enc, &d, &u);
     [enc endEncoding];
     return true;

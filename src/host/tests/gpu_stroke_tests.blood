@@ -26,6 +26,10 @@ priv fn stroke_block(mut st: Stage, x0: f32, x1: f32, rgb: u32) {
 }
 
 priv fn stroke_frame(st: Stage, other: u64) -> Option<buf<u8>> needs { ui.WindowHost, Host } {
+    stroke_frame_scaled(st, 1.0, other)
+}
+
+priv fn stroke_frame_scaled(st: Stage, scale: f32, other: u64) -> Option<buf<u8>> needs { ui.WindowHost, Host } {
     let sh = ui.Window.open(1.0, 1.0, "stroke", ui.tokens.Theme.Dark,
         ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
     defer sh.close()
@@ -35,7 +39,7 @@ priv fn stroke_frame(st: Stage, other: u64) -> Option<buf<u8>> needs { ui.Window
     let picture: [u64; 3] = [0; 3]
     assert Host.canvas_begin(0u64, 0u32, 0.0, 0u32) == 1u64
     assert Host.canvas_strokes(st.stroke_queue.points.view_of(), st.stroke_queue.runs.view_of()) == 1u64
-    assert Host.canvas_arm_base(sh.host_handle(), STROKE_W.to_u32(), STROKE_H.to_u32(), 1.0, blank, 0u32, 0u32, 1u32,
+    assert Host.canvas_arm_base(sh.host_handle(), STROKE_W.to_u32(), STROKE_H.to_u32(), scale, blank, 0u32, 0u32, 1u32,
         blank, blank, 0u32) == 1u64
     assert Host.canvas_try_batch(quads, st.tris.view_of(), images, other, picture) == 1u64
     if Host.canvas_finish() == 0u64 { return .None }
@@ -270,6 +274,75 @@ test "bloodshot.gpu: oversized layers and base passes interleave strokes with fi
             assert stroke_green(bgra, 16, 44) >= 250u8 && stroke_green(bgra, 48, 44) <= 5u8
             let report = verify_picture(oversized_scene(rig), ui.OutlineText {}, VerifyConfig.default())?
             assert report.gpu_cap_exceeded == 0
+        }
+    }
+}
+
+test "bloodshot.gpu: strokes land on the same pixels at every backing scale" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        for style in [STROKE_SMOOTH, STROKE_PENCIL, STROKE_CRAYON] {
+            for scale in [1.0f32, 2.0f32, 4.0f32] {
+                let st = stroke_stage()
+                let pts: Vec<StrokePoint> = []
+                for i in 0..9 {
+                    pts.push(StrokePoint {
+                        x: (4.0 + 7.0 * i.to_f32()) / scale, y: 36.0 / scale, radius: (5.0 / scale).to_f16(), pad: 0u16
+                        color: 0xff0000ffu32, stroke_id: 0u32, arc_len: 0.0
+                    })
+                }
+                st.stroke_points(pts.view_of(), style, 0.0, 0u32)
+                let .Some(bgra) = stroke_frame_scaled(st, scale, 0u64) else {
+                    fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "scaled stroke frame"))
+                }
+                assert stroke_count(bgra, 4, 30, 36) > 60 && stroke_count(bgra, 34, 60, 36) > 60
+                assert stroke_count(bgra, 0, 64, 12) == 0 && stroke_count(bgra, 0, 64, 24) == 0
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct StrokedPage {}
+
+impl Painter for StrokedPage {
+    fn draw(_rig: StrokedPage, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let green = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x00ff00u32, 1.0)) })
+        let root = v.open_stack("root", ui.Box { style: green, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let unit = sample.vw_pt / 64.0
+        let pts = [
+            StrokePoint { x: 40.0 * unit, y: 36.0 * unit, radius: (5.0 * unit).to_f16(), pad: 0u16
+                color: 0xff0000ffu32, stroke_id: 0u32, arc_len: 0.0 }
+            StrokePoint { x: 56.0 * unit, y: 36.0 * unit, radius: (5.0 * unit).to_f16(), pad: 0u16
+                color: 0xff0000ffu32, stroke_id: 0u32, arc_len: 0.0 }
+        ]
+        stage.stroke_points(pts, STROKE_SMOOTH, 0.0, 0u32)
+        v.end(move root)
+    }
+}
+
+test "bloodshot.gpu: a stroked page fills the captured frame at 1x and 2x" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host, TextHost } {
+        for scale in [BackingScale.OneX, BackingScale.Retina2x] {
+            let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale, ..CanvasSpec.hd1080p60() }
+            let scene = Scene<StrokedPage> {
+                title: "Stroked page", spec, duration_ns: ms(100), rig: StrokedPage {}
+                tl: CompiledTimeline.empty(ms(100))
+                audio: []
+            }
+            let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+            defer sh.close()
+            let h = EvalHarness.new(scene)
+            h.frame(scene, 0)
+            let post = PostScratch.new()
+            let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+            let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+            capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+            for (x, y) in [(4u64, 4u64), (60u64, 4u64), (4u64, 44u64), (60u64, 46u64)] {
+                assert stroke_green(pixels, x, y) >= 250u8 && stroke_red(pixels, x, y) <= 5u8
+            }
+            assert stroke_red(pixels, 48, 36) >= 250u8 && stroke_green(pixels, 48, 36) <= 5u8
         }
     }
 }
