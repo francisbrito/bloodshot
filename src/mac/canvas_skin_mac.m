@@ -96,6 +96,8 @@ bool bs_skin_ring_write(BsSkinRing *ring, id<MTLDevice> device,
             }
         }
         for (uint32_t s = 0; s < BS_SKIN_RING_SLOTS; ++s) {
+            if (ring->bone_slots[s]) memcpy(bone_slots[s].contents, ring->bone_slots[s].contents, ring->bone_cap);
+            if (ring->header_slots[s]) memcpy(header_slots[s].contents, ring->header_slots[s].contents, ring->header_cap);
             ring->bone_slots[s] = bone_slots[s];
             ring->header_slots[s] = header_slots[s];
         }

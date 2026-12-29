@@ -117,3 +117,39 @@ test "bloodshot.gpu: two skinned instances draw at their own bones" {
         assert ar >= 250u8 && br >= 250u8 && cr <= 5u8
     }
 }
+
+test "bloodshot.gpu: a skin ring slot still draws its own bones after the ring grows" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let verts = [skin_vertex(0.0, 0.0), skin_vertex(16.0, 0.0), skin_vertex(16.0, 16.0), skin_vertex(0.0, 16.0)]
+        let opaque: [u32; 6] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+        let none: [u32; 0] = []
+        let mesh = Host.skin_mesh_upload(verts, opaque, none, 0u32)
+        assert mesh != 0u64
+        defer Host.skin_mesh_release(mesh)
+        let few = [SkinBone { m00: 1.0, m01: 0.0, tx: 8.0, m10: 0.0, m11: 1.0, ty: 8.0 }]
+        let one = [SkinInstance { bone_offset: 0u32, base_z: 0u16, boil_step: 0u8, flags: 0u8 }]
+        let old = Host.skin_ring_write(mesh, few, one)
+        let bones: Vec<SkinBone> = []
+        let instances: Vec<SkinInstance> = []
+        for i in 0..5000 {
+            bones.push(SkinBone { m00: 1.0, m01: 0.0, tx: 40.0, m10: 0.0, m11: 1.0, ty: 40.0 })
+            instances.push(SkinInstance { bone_offset: i.to_u32(), base_z: 0u16, boil_step: 0u8, flags: 0u8 })
+        }
+        let grown = Host.skin_ring_write(mesh, bones.view_of(), instances.view_of())
+        assert old != 0u64 && grown != 0u64 && old != grown
+        let bytes = STENCIL_W * STENCIL_W * 4
+        let bgra = std.buf.filled<u8>(bytes, 0u8)
+        let sl = std.buf.slice_mut<u8>(mut bgra, 0, bytes)
+        assert Host.skin_encode(mesh, old, 1u32, 0.0, 64u32, 64u32, mut sl) == 1u64
+        let (ar, _, _) = stencil_pixel(bgra, 16, 16)
+        let (br, _, _) = stencil_pixel(bgra, 48, 48)
+        assert ar >= 250u8 && br <= 5u8
+        let next = std.buf.filled<u8>(bytes, 0u8)
+        let nl = std.buf.slice_mut<u8>(mut next, 0, bytes)
+        assert Host.skin_encode(mesh, grown, 5000u32, 0.0, 64u32, 64u32, mut nl) == 1u64
+        let (cr, _, _) = stencil_pixel(next, 16, 16)
+        let (dr, _, _) = stencil_pixel(next, 48, 48)
+        assert cr <= 5u8 && dr >= 250u8
+    }
+}
