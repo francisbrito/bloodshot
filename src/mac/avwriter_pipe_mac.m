@@ -57,6 +57,20 @@ static void pipe_drain_stderr(int fd, char *out, size_t cap) {
     out[used] = '\0';
 }
 
+static void pipe_start_stderr_reader(uint64_t handle, int fd) {
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    dispatch_queue_t queue = dispatch_queue_create("bloodshot.ffmpeg.stderr", attr);
+    pthread_mutex_lock(&bs_cv_mu);
+    BsYuvCapture *c = bs_yuv420_slot_locked(handle);
+    if (c) {
+        c->stderr_group = dispatch_group_create();
+        dispatch_group_async(c->stderr_group, queue, ^{
+            pipe_drain_stderr(fd, c->stderr_tail, sizeof(c->stderr_tail));
+        });
+    }
+    pthread_mutex_unlock(&bs_cv_mu);
+}
+
 BLOODSHOT_EXPORT uint64_t bloodshot_av_yuv_pipe_open(uint32_t w, uint32_t h, const uint8_t *args_ptr, uint64_t args_len) {
     if (!args_ptr || args_len == 0uLL) return 0uLL;
     char *buf = (char *)malloc((size_t)args_len + 1u);
@@ -95,6 +109,13 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_yuv_pipe_open(uint32_t w, uint32_t h, con
     }
     fcntl(in_fds[1], F_SETFD, FD_CLOEXEC);
     fcntl(err_fds[0], F_SETFD, FD_CLOEXEC);
+    if (fcntl(in_fds[1], F_SETNOSIGPIPE, 1) != 0) {
+        close(in_fds[0]); close(in_fds[1]);
+        close(err_fds[0]); close(err_fds[1]);
+        free(argv); free(buf);
+        bs_av_set_error("failed suppressing SIGPIPE on the ffmpeg stdin pipe");
+        return 0uLL;
+    }
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -119,7 +140,6 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_yuv_pipe_open(uint32_t w, uint32_t h, con
         bs_av_set_error("failed spawning ffmpeg for async YUV420P pipe");
         return 0uLL;
     }
-    signal(SIGPIPE, SIG_IGN);
     uint64_t handle = bs_yuv420_open_internal(w, h, true, pid, in_fds[1], err_fds[0]);
     if (!handle) {
         close(in_fds[1]);
@@ -127,7 +147,9 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_yuv_pipe_open(uint32_t w, uint32_t h, con
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         close(err_fds[0]);
+        return 0uLL;
     }
+    pipe_start_stderr_reader(handle, err_fds[0]);
     return handle;
 }
 
@@ -135,20 +157,17 @@ bool bs_yuv420_pipe_finish(BsYuvCapture *c, bool abort_pipe, dispatch_group_t gr
     if (abort_pipe && pid > 0) kill(pid, SIGKILL);
     if (grp) dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
     if (stdin_fd >= 0) close(stdin_fd);
-    char err_tail[BS_ERR_CAP] = {0};
-    if (stderr_fd >= 0) {
-        if (!abort_pipe) pipe_drain_stderr(stderr_fd, err_tail, sizeof(err_tail));
-        close(stderr_fd);
-    }
+    if (c->stderr_group) dispatch_group_wait(c->stderr_group, DISPATCH_TIME_FOREVER);
+    if (stderr_fd >= 0) close(stderr_fd);
     int status = 0;
     if (pid > 0) {
         while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
     if (abort_pipe) return true;
     if (atomic_load(&c->pipe_failed) || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        if (err_tail[0] != '\0') {
+        if (c->stderr_tail[0] != '\0') {
             char msg[BS_ERR_CAP];
-            snprintf(msg, sizeof(msg), "ffmpeg async pipe failed: %s", err_tail);
+            snprintf(msg, sizeof(msg), "ffmpeg async pipe failed: %s", c->stderr_tail);
             bs_av_set_error(msg);
         } else {
             bs_av_set_error("ffmpeg async pipe exited non-zero");

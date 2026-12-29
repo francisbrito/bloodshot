@@ -18,6 +18,7 @@
 #import <Metal/Metal.h>
 
 #import "canvas_format.h"
+#import "metal_shared.h"
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -244,6 +245,8 @@ typedef struct {
     dispatch_semaphore_t in_flight_sem;
     dispatch_queue_t pipe_queue;
     dispatch_group_t pipe_group;
+    dispatch_group_t stderr_group;
+    char stderr_tail[BS_ERR_CAP];
     pid_t child_pid;
     int stdin_fd;
     int stderr_fd;
