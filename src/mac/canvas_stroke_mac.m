@@ -86,7 +86,6 @@ bool bs_stroke_draw(id<MTLRenderCommandEncoder> enc, id<MTLDevice> device, uint3
     const StrokeQuadUniforms su = {
         .point_count = r->count,
         .style_mode = r->style,
-        .miter_limit = 4.0f,
         .aa_margin = 1.5f,
         .z_ndc = z_ndc,
         .grain_seed = (float)(r->boil_step % 64u),
